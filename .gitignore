@@ -1,0 +1,37 @@
+# Gradle
+.gradle/
+build/
+local.properties
+gradle-app.setting
+!gradle-wrapper.jar
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Secrets, keys and keystores - never commit these
+*.keystore
+*.jks
+*.p12
+*.pem
+keystore.properties
+secrets.properties
+.env
+.env.*
+api-keys.*
+google-services.json
+
+# Build output - never commit APKs or bundles
+*.apk
+*.aab
+*.ap_
+*.dex
+apk/
+output-metadata.json
+
+# OS noise
+.DS_Store
+Thumbs.db
