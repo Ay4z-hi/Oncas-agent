@@ -380,14 +380,17 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         pushToTalk.start(
             onResult = { text ->
                 isPushingToTalk = false
-                val cleaned = SystemSpeechEngine.stripWakePhrase(text)
-                val spokenCommand = cleaned.ifBlank { text.trim() }
+                logLine("VOICE", "STT_RAW: \"$text\"")
+                // The user tapped Talk, so no wake word is needed. The wake phrase is
+                // removed only when it is really there.
+                val spokenCommand = SystemSpeechEngine.stripWakePhrase(text).ifBlank { text.trim() }
+                logLine("VOICE", "FILTERED: \"$spokenCommand\"")
                 liveTranscript = ""
-                logLine("VOICE", "Heard: $text")
                 if (spokenCommand.length < 2) {
                     logLine("VOICE", "No command in that transcript.")
                     AhianOverlayService.instance?.endSession()
                 } else {
+                    // Straight into the shared runner, exactly like a typed command.
                     runCommand(spokenCommand, spoken = true)
                 }
             },

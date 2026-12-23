@@ -34,6 +34,8 @@ class SafetyInterceptor {
     )
 
     fun assess(toolName: String, args: JSONObject): Assessment {
+        // These open a search, a page, the dialer or the music app. They never act by themselves.
+        if (toolName in SAFE_TOOLS) return Assessment(Risk.LOW, "")
         val nameLower = toolName.lowercase()
         val argText = args.toString().lowercase()
 
@@ -48,6 +50,10 @@ class SafetyInterceptor {
             return Assessment(Risk.HIGH, "arguments mention \"$wordHit\"")
         }
         return Assessment(Risk.LOW, "")
+    }
+
+    companion object {
+        private val SAFE_TOOLS = setOf("web_search", "open_url", "dial_number", "play_media")
     }
 }
 
@@ -110,6 +116,10 @@ class McpToolRegistry(
         val tools = JSONArray()
         tools.put(tool("read_screen_tree", "Read the current screen as compact JSON with visible/clickable/editable nodes.", props { it.put("max_nodes", intProp("Maximum nodes to return (default 80, max 80).")) }, JSONArray()))
         tools.put(tool("open_app", "Open an installed app by its name or alias. Fuzzy matching accepts speech-to-text typos.", props { it.put("name", stringProp("App name or alias, e.g. Firefox")) }, JSONArray().put("name")))
+        tools.put(tool("open_url", "Open a URL at once with ACTION_VIEW. A YouTube search URL opens inside the YouTube app. Fastest option for a site or a video.", props { it.put("url", stringProp("Full URL, e.g. https://www.youtube.com/results?search_query=news")) }, JSONArray().put("url")))
+        tools.put(tool("web_search", "Search the web at once with ACTION_WEB_SEARCH. Use this for a question or a lookup instead of opening a browser and typing.", props { it.put("query", stringProp("What to search for.")) }, JSONArray().put("query")))
+        tools.put(tool("dial_number", "Open the dialer with a number filled in. It never places the call. For a contact by name use the screen tools.", props { it.put("number", stringProp("Phone number, digits only.")) }, JSONArray().put("number")))
+        tools.put(tool("play_media", "Ask the music app to play a song or artist at once with MEDIA_PLAY_FROM_SEARCH.", props { it.put("query", stringProp("Song, artist or playlist.")) }, JSONArray().put("query")))
         tools.put(tool("list_installed_apps", "List every installed app display name on this phone.", props { }, JSONArray()))
         tools.put(tool("tap_text", "Tap the first UI element whose text or description contains the target.", props { it.put("target", stringProp("Visible text or content description to tap.")) }, JSONArray().put("target")))
         tools.put(tool("tap_coordinates", "Tap a screen point in pixels.", props { it.put("x", intProp("Horizontal pixel.")).put("y", intProp("Vertical pixel.")) }, JSONArray().put("x").put("y")))
@@ -187,6 +197,32 @@ class McpToolRegistry(
             if (key.isEmpty()) return "error: key must not be empty"
             val removed = memory.deleteFact(key) || memory.forgetFactFuzzy(key)
             return if (removed) "forgotten: $key" else "error: no fact matched \"$key\""
+        }
+
+        // Direct intents need no accessibility service.
+        when (name) {
+            "open_url" -> {
+                val url = args.optString("url").trim()
+                if (url.isEmpty()) return "error: url must not be empty"
+                return NativeIntents.openUrl(appContext, url)
+                    ?: "error: no app can open $url"
+            }
+            "web_search" -> {
+                val query = args.optString("query").trim()
+                if (query.isEmpty()) return "error: query must not be empty"
+                return NativeIntents.webSearch(appContext, query)
+                    ?: "error: no app can search the web"
+            }
+            "dial_number" -> {
+                val number = args.optString("number").trim()
+                return NativeIntents.dial(appContext, number)
+                    ?: "error: \"$number\" is not a dialable number"
+            }
+            "play_media" -> {
+                val query = args.optString("query").trim()
+                return NativeIntents.playMedia(appContext, query)
+                    ?: "error: no music app accepted \"$query\""
+            }
         }
 
         val service = AhianAccessibilityService.instance
@@ -280,7 +316,8 @@ class McpToolRegistry(
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         val BUILT_IN_TOOLS = setOf(
             "read_screen_tree", "open_app", "list_installed_apps", "tap_text", "tap_coordinates",
-            "type_text", "scroll", "press_home", "press_back", "remember_fact", "forget_fact"
+            "type_text", "scroll", "press_home", "press_back", "remember_fact", "forget_fact",
+            "open_url", "web_search", "dial_number", "play_media"
         )
     }
 }

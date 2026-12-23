@@ -502,8 +502,8 @@ class AhianOverlayService : Service() {
             val wobbleAmp = 2.4f * density * (0.6f + Random.nextFloat() * 0.6f)
             val wobbleCycles = 1.6f + Random.nextFloat() * 0.9f
 
-            // Snappy travel: 240 to 320 ms, depending on the distance.
-            val travel = (durationMs + (distance / 40f).toLong()).coerceIn(240L, 320L)
+            // Snappy travel: 180 to 240 ms, depending on the distance.
+            val travel = (durationMs + (distance / 40f).toLong()).coerceIn(180L, 240L)
             moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = travel
                 interpolator = OvershootInterpolator(0.9f)
@@ -677,7 +677,7 @@ class AhianOverlayService : Service() {
         private const val TAG = "AhianOverlay"
         private const val IDLE_FADE_DELAY_MS = 2600L
         private const val SESSION_FADE_DELAY_MS = 1500L
-        private const val CURSOR_GLIDE_MS = 300L
+        private const val CURSOR_GLIDE_MS = 210L
         private const val SWIPE_GLIDE_MS = 400L
         private const val CURSOR_TIMEOUT_MS = 1400L
         const val ACTION_PREVIEW = "com.ahian.agent.action.PREVIEW_OVERLAY"

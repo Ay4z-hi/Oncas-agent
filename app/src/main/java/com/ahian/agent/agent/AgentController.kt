@@ -97,6 +97,7 @@ object AgentController {
         isRunning = true
         notifyRunning(true)
         log("YOU", trimmed)
+        log("ROUTER", "DISPATCHED_TO_ROUTER")
 
         // Overlay session: ring, caption and a cursor that fades in at the center.
         val overlay = AhianOverlayService.ensureRunning(context)
@@ -107,6 +108,7 @@ object AgentController {
             try {
                 // 1. Instant local fast path: no network, no API cost.
                 val local = OfflineCommandRouter.route(context, trimmed)
+                log("ROUTER", "ROUTER_RESULT: ${local?.detail ?: "no local match"}")
                 if (local != null) {
                     log("LOCAL", local.detail)
                     overlay?.showCaption(local.reply)
@@ -125,6 +127,7 @@ object AgentController {
                     return@launch
                 }
                 if (spoken) speaker?.speakAck()
+                log("LLM", "LLM_CALLED: ${config.model.ifBlank { "model" }}")
 
                 runner.runCommand(config, trimmed).collect { event ->
                     when (event) {

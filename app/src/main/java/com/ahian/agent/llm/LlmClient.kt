@@ -167,7 +167,8 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private const val GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-        const val MAX_TOKENS = 256
+        // 256 cut long tool-call JSON in half on multi-step requests.
+        const val MAX_TOKENS = 1024
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -255,6 +256,8 @@ class AhianAgent(
         appendLine("You act step by step. On each step call one tool, look at the result, then decide the next step.")
         appendLine("Voice input may contain phonetic speech-to-text typos (e.g., 'gem and i' = 'Gemini', 'son ara' = 'Sonara'). Infer the user's intended installed app/action confidently and execute the tool instead of repeating the words back.")
         appendLine("Rules:")
+        appendLine("- Prefer one direct intent tool over slow manual tapping: open_url for a site or a YouTube search, web_search for a question, play_media for music, dial_number for the dialer, open_app for a plain app launch. These finish in one step.")
+        appendLine("- Only use read_screen_tree and tap_text/tap_coordinates for navigation inside an app, for example tapping a specific WhatsApp contact or a button with no direct intent.")
         appendLine("- If the user asks to open an app, call open_app at once with the best matching name. Do not ask first.")
         appendLine("- Use read_screen_tree to see the screen before guessing coordinates.")
         appendLine("- Use tap_text when an element has clear text. Use tap_coordinates only when needed.")

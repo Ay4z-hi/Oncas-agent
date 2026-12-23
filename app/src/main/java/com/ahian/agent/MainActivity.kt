@@ -657,7 +657,7 @@ private fun HoldToTalkButton(vm: AhianViewModel) {
             }
     ) {
         Text(
-            text = if (vm.isPushingToTalk) "Listening..." else "Hold",
+            text = if (vm.isPushingToTalk) "Listening..." else "Talk",
             fontSize = 13.sp,
             color = if (vm.isPushingToTalk) AhianColors.Background else AhianColors.TextPrimary,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)

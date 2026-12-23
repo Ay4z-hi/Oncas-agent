@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -54,6 +56,8 @@ class AhianWakeService : Service(), AgentController.Listener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var restartJob: Job? = null
+    private var followUpJob: Job? = null
+    private lateinit var followUp: PushToTalk
 
     override fun onCreate() {
         super.onCreate()
@@ -61,6 +65,7 @@ class AhianWakeService : Service(), AgentController.Listener {
         speaker = AhianSpeaker(this)
         models = ModelStore(this)
         engine = SystemSpeechEngine(this)
+        followUp = PushToTalk(this)
         vault = ApiKeyVault(this)
         memory = AhianMemoryDb(this)
         val client = LlmClient.defaultClient()
@@ -123,7 +128,9 @@ class AhianWakeService : Service(), AgentController.Listener {
                 VoiceDiagnostics.error(message)
                 updateNotification(message.take(80))
                 // A missing offline model or native library must not kill voice.
-                if (engine !is SystemSpeechEngine && message.contains("model", ignoreCase = true)) {
+                if (engine !is SystemSpeechEngine &&
+                    message.startsWith(SherpaOnnxEngine.UNAVAILABLE)
+                ) {
                     engine = SystemSpeechEngine(this)
                     VoiceDiagnostics.record(engine.name, "fallback after: $message")
                     scheduleRestart(400L)
@@ -139,26 +146,80 @@ class AhianWakeService : Service(), AgentController.Listener {
         runCatching { speaker.stop() }
     }
 
-    /** Stops the mic, acknowledges, then runs the shared agent loop on the heard command. */
-    private fun handleCommand(command: String) {
-        if (command.isBlank()) {
-            speaker.speak("Yes?")
+    /** Strips the wake phrase, then runs the shared agent runner on the heard command. */
+    private fun handleCommand(raw: String) {
+        AgentController.log("VOICE", "STT_RAW: \"${raw}\"")
+        val filtered = SystemSpeechEngine.stripWakePhrase(raw).ifBlank { raw.trim() }
+        AgentController.log("VOICE", "FILTERED: \"${filtered}\"")
+        if (filtered.isBlank()) {
+            askAgain()
             return
         }
+        runCommand(filtered)
+    }
+
+    /** One command into the shared runner, so voice and typed commands behave the same. */
+    private fun runCommand(command: String) {
         if (AgentController.isRunning) {
             Log.i(TAG, "Already working, ignoring \"$command\"")
             return
         }
-
         releaseMicLock()
         VoiceDiagnostics.record(engine.name, "command: ${command.take(60)}")
-        AgentController.log("VOICE", "Heard: $command")
         updateNotification("Working on: ${command.take(60)}")
 
         val started = AgentController.runCommand(command, vault.load(), spoken = true)
         if (!started) {
             Log.w(TAG, "Command was not started")
             scheduleRestart()
+        }
+    }
+
+    /** The user said only the wake word: beep, say "Yes?" and capture the next sentence. */
+    private fun askAgain() {
+        if (AgentController.isRunning) return
+        releaseMicLock()
+        beep()
+        speaker.speak("Yes?")
+        updateNotification("Yes? Listening for your command...")
+        VoiceDiagnostics.record(engine.name, "waiting for the command after the wake word")
+        followUpJob?.cancel()
+        followUpJob = scope.launch {
+            delay(400L)
+            var guard = 0
+            while (SpeechBus.speaking && guard < 40) {
+                delay(100L)
+                guard++
+            }
+            if (!isRunning || AgentController.isRunning) return@launch
+            followUp.start(
+                onResult = { text ->
+                    AgentController.log("VOICE", "STT_RAW: \"$text\"")
+                    val filtered = SystemSpeechEngine.stripWakePhrase(text).ifBlank { text.trim() }
+                    AgentController.log("VOICE", "FILTERED: \"$filtered\"")
+                    if (filtered.isBlank()) scheduleRestart() else runCommand(filtered)
+                },
+                onError = { message ->
+                    VoiceDiagnostics.error(message)
+                    updateNotification(message.take(80))
+                    scheduleRestart()
+                },
+                onPartial = { partial ->
+                    if (partial.isNotBlank()) updateNotification("Heard: ${partial.take(48)}")
+                }
+            )
+        }
+    }
+
+    /** Very short beep, so the user knows Ahian is ready for the command. */
+    private fun beep() {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 40)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
+            scope.launch {
+                delay(300L)
+                runCatching { tone.release() }
+            }
         }
     }
 
@@ -262,6 +323,8 @@ class AhianWakeService : Service(), AgentController.Listener {
         }
         AgentController.removeListener(this)
         restartJob?.cancel()
+        followUpJob?.cancel()
+        runCatching { followUp.cancel() }
         scope.cancel()
         speaker.shutdown()
         isListening = false

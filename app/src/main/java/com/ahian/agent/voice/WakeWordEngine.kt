@@ -180,8 +180,9 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
         val now = System.currentTimeMillis()
         if (now - lastWakeAt < WAKE_DEBOUNCE_MS) return
         val command = stripWakePhrase(text)
-        if (command.length < 2) return
         lastWakeAt = now
+        // An empty command means "the wake word alone": the service answers "Yes?" and
+        // then captures the next sentence.
         wakeHandler?.invoke(command)
     }
 
@@ -225,8 +226,9 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
 }
 
 /**
- * Push-to-talk: one short listen that returns a single transcript. This is the reliable
- * fallback when the always-on loop misses a command.
+ * The Talk button: one listen that always returns a transcript. A quick tap still gets a
+ * full listen window, the capture ends after a short silence, and the last partial result
+ * is used when the recognizer returns no final text.
  */
 class PushToTalk(private val context: Context) {
 
@@ -236,6 +238,18 @@ class PushToTalk(private val context: Context) {
     private var onError: ((String) -> Unit)? = null
     private var onPartial: ((String) -> Unit)? = null
     private var finished = false
+    private var lastPartial = ""
+    private var speechStarted = false
+    private var startedAt = 0L
+    private var finishRequested = false
+
+    private val stopOnSilence = Runnable { endWindow() }
+    private val hardTimeout = Runnable {
+        if (!finished) {
+            // No final result came: use the last partial text, or report a miss.
+            if (lastPartial.isNotBlank()) deliver(lastPartial) else fail("I did not catch that.")
+        }
+    }
 
     fun start(
         onResult: (String) -> Unit,
@@ -246,12 +260,18 @@ class PushToTalk(private val context: Context) {
         this.onError = onError
         this.onPartial = onPartial
         finished = false
+        lastPartial = ""
+        speechStarted = false
+        finishRequested = false
+        startedAt = System.currentTimeMillis()
         mainHandler.post {
             val created = SpeechRecognizer.createSpeechRecognizer(context)
             recognizer = created
             created.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
+                override fun onBeginningOfSpeech() {
+                    speechStarted = true
+                }
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() = Unit
@@ -259,56 +279,89 @@ class PushToTalk(private val context: Context) {
 
                 override fun onError(error: Int) {
                     if (finished) return
-                    finished = true
-                    onError(errorText(error))
-                    release()
+                    // A used partial result is still a real command.
+                    if (lastPartial.isNotBlank()) deliver(lastPartial) else fail(errorText(error))
                 }
 
                 override fun onResults(results: Bundle?) {
                     if (finished) return
-                    finished = true
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull { it.isNotBlank() }
-                        ?.trim()
-                        .orEmpty()
-                    if (text.isEmpty()) onError("I did not catch that.") else onResult(text)
-                    release()
+                    val text = transcript(results).ifEmpty { lastPartial }
+                    if (text.isEmpty()) fail("I did not catch that.") else deliver(text)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
-                    val text = partialResults
-                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull { it.isNotBlank() }
-                        ?.trim()
-                        .orEmpty()
-                    if (text.isNotEmpty()) onPartial?.invoke(text)
+                    val text = transcript(partialResults)
+                    if (text.isEmpty()) return
+                    lastPartial = text
+                    speechStarted = true
+                    onPartial?.invoke(text)
+                    // End the capture 1.2 s after the last words, so a tap sends itself.
+                    mainHandler.removeCallbacks(stopOnSilence)
+                    mainHandler.postDelayed(stopOnSilence, SILENCE_AFTER_SPEECH_MS)
                 }
             })
             try {
                 created.startListening(RecognizerOptions.buildIntent(context, partialResults = true))
             } catch (t: Throwable) {
-                if (!finished) {
-                    finished = true
-                    onError("The recognizer did not start: ${t.message}")
-                }
-                release()
+                fail("The recognizer did not start: ${t.message}")
+                return@post
             }
+            // A release that came before the mic opened still gets a real window.
+            if (finishRequested) mainHandler.postDelayed(stopOnSilence, MIN_LISTEN_MS)
+            mainHandler.postDelayed(hardTimeout, HARD_TIMEOUT_MS)
         }
     }
 
     fun cancel() {
         finished = true
+        mainHandler.removeCallbacks(stopOnSilence)
+        mainHandler.removeCallbacks(hardTimeout)
         mainHandler.post { release() }
     }
 
-    /** Ends the listen window, so results arrive now. */
+    /** Release of the Talk button: end the window, but never cut a short tap off. */
     fun finish() {
+        finishRequested = true
         mainHandler.post {
-            runCatching { recognizer?.stopListening() }
+            val elapsed = System.currentTimeMillis() - startedAt
+            if (elapsed < MIN_LISTEN_MS && !speechStarted) {
+                mainHandler.removeCallbacks(stopOnSilence)
+                mainHandler.postDelayed(stopOnSilence, MIN_LISTEN_MS - elapsed)
+            } else {
+                endWindow()
+            }
         }
     }
 
+    private fun endWindow() {
+        mainHandler.removeCallbacks(stopOnSilence)
+        runCatching { recognizer?.stopListening() }
+    }
+
+    private fun deliver(text: String) {
+        if (finished) return
+        finished = true
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) fail("I did not catch that.") else runCatching { onResult?.invoke(trimmed) }
+        release()
+    }
+
+    private fun fail(message: String) {
+        if (finished) return
+        finished = true
+        runCatching { onError?.invoke(message) }
+        release()
+    }
+
+    private fun transcript(bundle: Bundle?): String = bundle
+        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        ?.firstOrNull { it.isNotBlank() }
+        ?.trim()
+        .orEmpty()
+
     private fun release() {
+        mainHandler.removeCallbacks(stopOnSilence)
+        mainHandler.removeCallbacks(hardTimeout)
         recognizer?.let {
             runCatching { it.stopListening() }
             runCatching { it.cancel() }
@@ -325,6 +378,15 @@ class PushToTalk(private val context: Context) {
             "Network problem. Check your connection."
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."
         else -> "Voice input failed (code $error)."
+    }
+
+    companion object {
+        /** A tap must listen at least this long, even if the finger lifts at once. */
+        private const val MIN_LISTEN_MS = 1600L
+        /** Capture ends this long after the last partial result. */
+        private const val SILENCE_AFTER_SPEECH_MS = 1200L
+        /** Hard limit, so a silent listen always ends. */
+        private const val HARD_TIMEOUT_MS = 9000L
     }
 }
 

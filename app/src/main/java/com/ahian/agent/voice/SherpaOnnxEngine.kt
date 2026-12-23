@@ -90,26 +90,26 @@ class SherpaOnnxEngine(
         if (running) return
         val kwsDir = store.installedDir(OfflineModels.keywordSpotting)
         if (kwsDir == null || !store.isInstalled(OfflineModels.keywordSpotting)) {
-            onError("Wake word model is not downloaded")
+            onError("$UNAVAILABLE wake word model is not downloaded")
             return
         }
         val sttDir = store.installedDir(OfflineModels.speechToText)
         if (sttDir == null || !store.isInstalled(OfflineModels.speechToText)) {
-            onError("Offline speech-to-text model is not downloaded")
+            onError("$UNAVAILABLE offline speech-to-text model is not downloaded")
             return
         }
         if (!SherpaBridge.isAvailable) {
-            onError("Sherpa-ONNX native library is not in this build; using Android speech")
+            onError("$UNAVAILABLE Sherpa-ONNX native library is not in this build")
             return
         }
         spotter = SherpaBridge.spotter(kwsDir) ?: run {
-            onError("Keyword spotter did not start")
+            onError("$UNAVAILABLE keyword spotter did not start")
             return
         }
         transcriber = SherpaBridge.transcriber(sttDir) ?: run {
             spotter?.release()
             spotter = null
-            onError("Speech-to-text model did not load")
+            onError("$UNAVAILABLE speech-to-text model did not load")
             return
         }
 
@@ -182,9 +182,11 @@ class SherpaOnnxEngine(
                 val command = captureCommand(recorder)
                 if (command.isNotEmpty()) {
                     val text = transcriber?.transcribe(command).orEmpty().trim()
-                    if (text.isNotEmpty()) onWake(text) else onError("I heard nothing after the wake word")
+                    // An empty transcript still means "the wake word alone": the service
+                    // answers "Yes?" and captures the next sentence.
+                    onWake(text)
                 } else {
-                    onPartial("")
+                    onWake("")
                 }
                 if (!running) break
             }
@@ -242,6 +244,7 @@ class SherpaOnnxEngine(
 
     companion object {
         private const val TAG = "AhianSherpa"
+        const val UNAVAILABLE = "Offline voice unavailable:"
         const val SAMPLE_RATE = 16000
         private const val FRAME_SAMPLES = 512
         /** About 800 ms of quiet ends the command. */

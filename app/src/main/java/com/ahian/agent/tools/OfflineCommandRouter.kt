@@ -13,6 +13,9 @@ import java.util.Locale
 /**
  * Instant local router. It answers the simple, direct commands in under 5 ms with no
  * network and no API cost. Anything complex goes to the cloud agent.
+ *
+ * Common actions use native Android intents (search, URL, dialer, media), so they finish in
+ * one step instead of a slow read-screen-and-tap loop.
  */
 object OfflineCommandRouter {
 
@@ -33,19 +36,84 @@ object OfflineCommandRouter {
             .trim()
         if (text.isEmpty()) return@withContext null
 
+        // ---- instant native intents ------------------------------------------------
+
+        YOUTUBE_SEARCH.matchEntire(text)?.let { match ->
+            val query = cleanQuery(match.groupValues[1])
+            if (query.isNotEmpty()) {
+                return@withContext NativeIntents.youtubeSearch(context, query)?.let {
+                    Handled("Searching YouTube for $query.", it)
+                }
+            }
+        }
+
+        GOOGLE_SEARCH.matchEntire(text)?.let { match ->
+            val query = cleanQuery(match.groupValues[1].ifEmpty { match.groupValues[2] })
+            if (query.isNotEmpty()) {
+                return@withContext NativeIntents.webSearch(context, query)?.let {
+                    Handled("Searching for $query.", it)
+                }
+            }
+        }
+
+        OPEN_AND_SEARCH.matchEntire(text)?.let { match ->
+            val app = cleanQuery(match.groupValues[1])
+            val query = cleanQuery(match.groupValues[2])
+            if (app.isNotEmpty() && query.isNotEmpty()) {
+                val target = when {
+                    app.contains("youtube") -> NativeIntents.youtubeSearch(context, query)
+                    app.contains("google") || app.contains("browser") || app.contains("chrome") ->
+                        NativeIntents.googleSearchUrl(context, query)
+                    else -> null
+                }
+                if (target != null) {
+                    return@withContext Handled("Opening $app for $query.", target)
+                }
+            }
+        }
+
+        PLAY_MEDIA.matchEntire(text)?.let { match ->
+            val query = cleanQuery(match.groupValues[1]).ifEmpty { "music" }
+            return@withContext NativeIntents.playMedia(context, query)?.let {
+                Handled("Playing $query.", it)
+            }
+        }
+
+        DIAL.matchEntire(text)?.let { match ->
+            val target = match.groupValues[1].trim()
+            // Only digits: a contact name needs the agent, this path must never guess.
+            if (target.any { it.isDigit() }) {
+                return@withContext NativeIntents.dial(context, target)?.let {
+                    Handled("Opening the dialer.", it)
+                }
+            }
+        }
+
+        OPEN_SITE.matchEntire(text)?.let { match ->
+            val site = cleanQuery(match.groupValues[1])
+            val url = SITES[site]
+            if (url != null) {
+                return@withContext NativeIntents.openUrl(context, url)?.let {
+                    Handled("Opening ${site.replaceFirstChar { c -> c.uppercase() }}.", it)
+                }
+            }
+        }
+
+        // ---- local device actions --------------------------------------------------
+
         when (text) {
             "go home", "home", "go to home", "go to the home screen", "back to home" -> {
-                return@withContext navigation(context) { it.pressHome() }?.let {
+                return@withContext navigation { it.pressHome() }?.let {
                     Handled("Home.", "home")
                 }
             }
             "go back", "back", "navigate back" -> {
-                return@withContext navigation(context) { it.pressBack() }?.let {
+                return@withContext navigation { it.pressBack() }?.let {
                     Handled("Back.", "back")
                 }
             }
             "recents", "recent apps", "show recents", "open recents", "recent tasks" -> {
-                return@withContext navigation(context) { it.recents() }?.let {
+                return@withContext navigation { it.recents() }?.let {
                     Handled("Recent apps.", "recents")
                 }
             }
@@ -53,7 +121,7 @@ object OfflineCommandRouter {
 
         SCROLL.matchEntire(text)?.let { match ->
             val direction = match.groupValues[1]
-            return@withContext navigation(context) { service ->
+            return@withContext navigation { service ->
                 val result = service.scroll(direction)
                 if (result.startsWith("error")) null else result
             }?.let { Handled(if (direction == "down") "Scrolled down." else "Scrolled up.", it) }
@@ -73,33 +141,43 @@ object OfflineCommandRouter {
         }
 
         OPEN_APP.matchEntire(text)?.let { match ->
-            val raw = match.groupValues[1]
-                .replace(Regex("\\b(the|app|application|for me|please|now)\\b"), " ")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (raw.isEmpty()) return@withContext null
-            // "open whatsapp and send a message" needs the full agent, not a local tap.
-            if (raw.contains(" and ") || raw.split(' ').size > 3) return@withContext null
-            val service = AhianAccessibilityService.instance ?: return@withContext null
-            val result = service.openAppByName(raw)
-            if (result.startsWith("error")) {
-                Log.i(TAG, "Local open failed for \"$raw\": $result")
-                null
-            } else {
-                Handled("Opening $raw.", result)
-            }
+            return@withContext openApp(context, match.groupValues[1])
         }
     }
 
+    /** Opens installed apps by name. Simple names only; complex requests go to the agent. */
+    private fun openApp(context: Context, rawName: String): Handled? {
+        val raw = rawName
+            .replace(Regex("\\b(the|app|application|for me|please|now)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (raw.isEmpty()) return null
+        // "open whatsapp and send a message" needs the full agent, not a local tap.
+        if (raw.contains(" and ") || raw.split(' ').size > 3) return null
+        SITES[raw]?.let { url ->
+            return NativeIntents.openUrl(context, url)?.let { Handled("Opening $raw.", it) }
+        }
+        val service = AhianAccessibilityService.instance ?: return null
+        val result = service.openAppByName(raw)
+        if (result.startsWith("error")) {
+            Log.i(TAG, "Local open failed for \"$raw\": $result")
+            return null
+        }
+        return Handled("Opening $raw.", result)
+    }
+
     /** Runs one accessibility call, but keeps the result only when it worked. */
-    private fun navigation(
-        context: Context,
-        action: (AhianAccessibilityService) -> String?
-    ): String? {
+    private fun navigation(action: (AhianAccessibilityService) -> String?): String? {
         val service = AhianAccessibilityService.instance ?: return null
         val result = runCatching { action(service) }.getOrNull() ?: return null
         return if (result.startsWith("error")) null else result
     }
+
+    private fun cleanQuery(raw: String): String = raw
+        .replace(Regex("^(?:for|about|the|a|an)\\s+"), "")
+        .replace(Regex("\\b(?:please|for me|now|on youtube|on google|in youtube)\\b"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 
     private fun setVolume(context: Context, direction: String): Handled? {
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
@@ -142,7 +220,23 @@ object OfflineCommandRouter {
         }
     }
 
+    /** Apps that have a direct URL, so no screen tapping is needed. */
+    private val SITES = mapOf(
+        "youtube" to "https://www.youtube.com",
+        "you tube" to "https://www.youtube.com",
+        "google" to "https://www.google.com",
+        "maps" to "https://maps.google.com",
+        "google maps" to "https://maps.google.com",
+        "gmail" to "https://mail.google.com"
+    )
+
     private val OPEN_APP = Regex("^(?:please )?(?:open|launch|start|run|go to) (?:the )?(.+?)(?: app)?$")
+    private val OPEN_SITE = Regex("^(?:open|launch|go to) (?:the )?(.+?)(?: app| website| site)?$")
+    private val OPEN_AND_SEARCH = Regex("^(?:open|launch) (.+?) and (?:search|find|look up) (?:for )?(.+)$")
+    private val YOUTUBE_SEARCH = Regex("^(?:search|find|look up|play) (.+?) (?:on|in) youtube$")
+    private val GOOGLE_SEARCH = Regex("^(?:search|look up) (.+?) (?:on|in|with) google$|^google (.+)$")
+    private val PLAY_MEDIA = Regex("^(?:play|put on) (?:some |the )?(?:music|song|songs)$")
+    private val DIAL = Regex("^(?:call|dial|phone) (?:the number )?(.+)$")
     private val SCROLL = Regex("^(?:scroll|swipe) (up|down)$")
     private val VOLUME = Regex("^(?:turn |set )?volume (up|down)$")
     private val MUTE = Regex("^(?:mute|mute volume|volume mute|turn volume off|silence)$")

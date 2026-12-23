@@ -63,6 +63,9 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     // Unpacks the optional tar.bz2 offline voice models.
     implementation("org.apache.commons:commons-compress:1.26.2")
+    // Real offline wake word (KeywordSpotter) and offline STT (OnlineRecognizer).
+    // Same AAR as the official sherpa-onnx v2.0.4 Android release asset.
+    implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.4")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
