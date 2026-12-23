@@ -30,11 +30,12 @@ sealed interface AgentEvent {
 /** Thin OpenAI-compatible chat-completions client (BYOK). */
 class LlmClient(private val client: OkHttpClient = defaultClient()) {
 
-    suspend fun chat(config: VaultConfig, messages: JSONArray, tools: JSONArray?): JSONObject =
-        withContext(Dispatchers.IO) {
-            val url = "${config.endpointBase()}/chat/completions"
+    suspend fun chat(config: VaultConfig, messages: JSONArray, tools: JSONArray?): JSONObject {
+        val clean = config.sanitized()
+        return withContext(Dispatchers.IO) {
+            val url = "${clean.endpointBase()}/chat/completions"
             val payload = JSONObject().apply {
-                put("model", config.model)
+                put("model", clean.model)
                 put("messages", messages)
                 put("temperature", 0.2)
                 if (tools != null && tools.length() > 0) {
@@ -44,7 +45,7 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
             }
             val request = Request.Builder()
                 .url(url)
-                .header("Authorization", "Bearer ${config.apiKey}")
+                .header("Authorization", "Bearer ${clean.apiKey}")
                 .header("Content-Type", "application/json")
                 .header("HTTP-Referer", "https://github.com/Ay4z-hi/Oncas-agent")
                 .header("X-Title", "Ahian")
@@ -63,20 +64,22 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
                 }
             }
         }
+    }
 
     /** One tiny request to check the key, URL and model. */
     suspend fun testConnection(config: VaultConfig): Result<String> {
-        if (!config.isConfigured) return Result.failure(IllegalStateException("Fill in provider, API key, base URL and model."))
+        val clean = config.sanitized()
+        if (!clean.isConfigured) return Result.failure(IllegalStateException("Fill in provider, API key, base URL and model."))
         return try {
             val messages = JSONArray().put(JSONObject().put("role", "user").put("content", "Reply with the single word: ok"))
             val payload = JSONObject()
-                .put("model", config.model)
+                .put("model", clean.model)
                 .put("messages", messages)
                 .put("temperature", 0)
                 .put("max_tokens", 16)
             val request = Request.Builder()
-                .url("${config.endpointBase()}/chat/completions")
-                .header("Authorization", "Bearer ${config.apiKey}")
+                .url("${clean.endpointBase()}/chat/completions")
+                .header("Authorization", "Bearer ${clean.apiKey}")
                 .header("Content-Type", "application/json")
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
@@ -89,7 +92,7 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
                         val reply = JSONObject(body)
                             .optJSONArray("choices")?.optJSONObject(0)
                             ?.optJSONObject("message")?.optString("content").orEmpty().trim()
-                        Result.success(if (reply.isEmpty()) "Connected. ${config.model} answered." else "Connected. ${config.model} said: ${reply.take(60)}")
+                        Result.success(if (reply.isEmpty()) "Connected. ${clean.model} answered." else "Connected. ${clean.model} said: ${reply.take(60)}")
                     }
                 }
             }
@@ -98,8 +101,70 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
         }
     }
 
+    /**
+     * Lists the models the key can use.
+     *
+     * Gemini needs its own endpoint (/v1beta/models?key=...); every other
+     * OpenAI-compatible provider exposes {baseUrl}/models.
+     */
+    suspend fun fetchModels(config: VaultConfig): Result<List<String>> {
+        val clean = config.sanitized()
+        if (clean.apiKey.isBlank()) return Result.failure(IllegalStateException("Add your API key first."))
+        return withContext(Dispatchers.IO) {
+            try {
+                val url = if (clean.isGemini) {
+                    "$GEMINI_MODELS_URL?key=${clean.apiKey}"
+                } else {
+                    "${clean.endpointBase()}/models"
+                }
+                if (clean.isGemini.not() && clean.endpointBase().isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Add the base URL first."))
+                }
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer ${clean.apiKey}")
+                    .header("Content-Type", "application/json")
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(IOException("HTTP ${response.code}: ${body.take(300)}"))
+                    }
+                    val parsed = parseModels(body, clean.isGemini)
+                    if (parsed.isEmpty()) {
+                        Result.failure(IOException("The provider returned no usable models. Type the model name by hand."))
+                    } else {
+                        Result.success(parsed)
+                    }
+                }
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+    }
+
+    private fun parseModels(body: String, gemini: Boolean): List<String> {
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+        val data = root.optJSONArray("data") ?: root.optJSONArray("models") ?: return emptyList()
+        val names = mutableListOf<String>()
+        for (i in 0 until data.length()) {
+            val item = data.optJSONObject(i) ?: continue
+            val raw = if (gemini) {
+                item.optString("name").removePrefix("models/")
+            } else {
+                item.optString("id")
+            }.trim()
+            if (raw.isEmpty()) continue
+            if (gemini && !raw.contains("gemini")) continue
+            names.add(raw)
+        }
+        return names.distinct().sorted()
+    }
+
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
@@ -110,15 +175,20 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
 }
 
 /**
- * The agent loop: sends the system prompt (with local memory) and the user command, then
- * runs up to 8 LLM steps. Tool calls are executed through [McpToolRegistry] and every
- * step is emitted as an [AgentEvent]. Cancel the collecting coroutine to stop.
+ * The agent loop: sends the system prompt (with local memory and installed apps) and the
+ * user command, then runs up to 8 LLM steps. Tool calls are executed through
+ * [McpToolRegistry] and every step is emitted as an [AgentEvent]. Cancel the collecting
+ * coroutine to stop.
  */
 class AhianAgent(
     private val llm: LlmClient,
     private val registry: McpToolRegistry,
-    private val memory: AhianMemoryDb
+    private val memory: AhianMemoryDb,
+    private val installedApps: () -> String = { "" }
 ) {
+
+    /** Alias kept for callers that read better as "runCommand". */
+    fun runCommand(config: VaultConfig, command: String): Flow<AgentEvent> = run(config, command)
 
     fun run(config: VaultConfig, command: String): Flow<AgentEvent> = flow {
         registry.updateRemote(config.remoteMcpUrl)
@@ -142,7 +212,7 @@ class AhianAgent(
             val toolCalls = message.optJSONArray("tool_calls")
 
             if (toolCalls == null || toolCalls.length() == 0) {
-                emit(AgentEvent.Final(content.ifEmpty { "(Ahian finished with an empty response.)" }))
+                emit(AgentEvent.Final(content.ifEmpty { "I did not get an answer. Try again." }))
                 return@flow
             }
 
@@ -180,15 +250,23 @@ class AhianAgent(
     private fun buildSystemPrompt(): String = buildString {
         appendLine("You are Ahian, an AI agent that controls an Android phone for its owner.")
         appendLine("You act step by step. On each step call one tool, look at the result, then decide the next step.")
+        appendLine("Voice input may contain phonetic speech-to-text typos (e.g., 'gem and i' = 'Gemini', 'son ara' = 'Sonara'). Infer the user's intended installed app/action confidently and execute the tool instead of repeating the words back.")
         appendLine("Rules:")
+        appendLine("- If the user asks to open an app, call open_app at once with the best matching name. Do not ask first.")
         appendLine("- Use read_screen_tree to see the screen before guessing coordinates.")
         appendLine("- Use tap_text when an element has clear text. Use tap_coordinates only when needed.")
-        appendLine("- Use open_app with the app name; local app aliases are resolved automatically.")
+        appendLine("- Use list_installed_apps only when you are not sure what is installed.")
         appendLine("- Use remember_fact when the user tells you a habit, alias, nickname or preference.")
         appendLine("- High-risk actions (payments, deleting files or accounts, messages to unknown people) may be blocked until the user confirms in the app. If blocked, stop and tell the user.")
-        appendLine("- Keep answers short and plain. Answer in the user's language.")
+        appendLine("- Reply in 1-2 very short, natural sentences (under about 12 words). No markdown, no bullet lists, never read raw JSON or tool output aloud.")
+        appendLine("- Answer in the user's language.")
         appendLine()
         append(memory.systemPromptBlock())
+        val apps = installedApps()
+        if (apps.isNotBlank()) {
+            appendLine()
+            appendLine("Installed apps (display names): $apps")
+        }
     }
 
     companion object {

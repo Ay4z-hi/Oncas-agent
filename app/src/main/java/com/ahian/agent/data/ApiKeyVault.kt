@@ -9,13 +9,13 @@ import androidx.security.crypto.MasterKey
 /** Providers that speak the OpenAI chat-completions protocol. */
 enum class LlmProvider(val label: String, val baseUrl: String, val model: String) {
     OPENAI("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
-    GEMINI("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-1.5-flash"),
+    GEMINI("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
     OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
     CUSTOM("Custom", "", "gpt-4o-mini");
 
     companion object {
         fun fromLabel(label: String): LlmProvider =
-            values().firstOrNull { it.label.equals(label, ignoreCase = true) } ?: CUSTOM
+            values().firstOrNull { it.label.equals(label.trim(), ignoreCase = true) } ?: CUSTOM
     }
 }
 
@@ -30,13 +30,36 @@ data class VaultConfig(
     val isConfigured: Boolean
         get() = apiKey.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank()
 
+    val isGemini: Boolean
+        get() = provider.equals(LlmProvider.GEMINI.label, ignoreCase = true)
+
+    /**
+     * Returns a copy with every field cleaned. This removes accidental spaces and
+     * newlines that make providers answer HTTP 400 "unexpected model name format".
+     */
+    fun sanitized(): VaultConfig = copy(
+        provider = provider.trim(),
+        apiKey = cleanToken(apiKey),
+        baseUrl = cleanToken(baseUrl),
+        model = cleanToken(model),
+        remoteMcpUrl = remoteMcpUrl.trim()
+    )
+
     /** Base URL without a trailing slash and without a /chat/completions suffix. */
     fun endpointBase(): String {
-        var url = baseUrl.trim().trimEnd('/')
+        var url = cleanToken(baseUrl).trimEnd('/')
         if (url.endsWith("/chat/completions")) {
             url = url.removeSuffix("/chat/completions").trimEnd('/')
         }
         return url
+    }
+
+    companion object {
+        /**
+         * Keys, model IDs and URLs never contain whitespace. Strip all of it, including
+         * newlines pasted from a password manager.
+         */
+        fun cleanToken(value: String): String = value.filterNot { it.isWhitespace() }
     }
 }
 
@@ -68,23 +91,26 @@ class ApiKeyVault(context: Context) {
     }
 
     fun load(): VaultConfig {
-        val fallback = LlmProvider.fromLabel(prefs.getString(KEY_PROVIDER, LlmProvider.OPENAI.label) ?: LlmProvider.OPENAI.label)
-        return VaultConfig(
-            provider = fallback.label,
-            apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
-            baseUrl = prefs.getString(KEY_BASE_URL, fallback.baseUrl).orEmpty(),
-            model = prefs.getString(KEY_MODEL, fallback.model).orEmpty(),
-            remoteMcpUrl = prefs.getString(KEY_MCP_URL, "").orEmpty()
+        val provider = LlmProvider.fromLabel(
+            prefs.getString(KEY_PROVIDER, LlmProvider.OPENAI.label) ?: LlmProvider.OPENAI.label
         )
+        return VaultConfig(
+            provider = provider.label,
+            apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
+            baseUrl = prefs.getString(KEY_BASE_URL, provider.baseUrl).orEmpty(),
+            model = prefs.getString(KEY_MODEL, provider.model).orEmpty(),
+            remoteMcpUrl = prefs.getString(KEY_MCP_URL, "").orEmpty()
+        ).sanitized()
     }
 
     fun save(config: VaultConfig) {
+        val clean = config.sanitized()
         prefs.edit()
-            .putString(KEY_PROVIDER, config.provider)
-            .putString(KEY_API_KEY, config.apiKey.trim())
-            .putString(KEY_BASE_URL, config.endpointBase())
-            .putString(KEY_MODEL, config.model.trim())
-            .putString(KEY_MCP_URL, config.remoteMcpUrl.trim())
+            .putString(KEY_PROVIDER, clean.provider)
+            .putString(KEY_API_KEY, clean.apiKey)
+            .putString(KEY_BASE_URL, clean.endpointBase())
+            .putString(KEY_MODEL, clean.model)
+            .putString(KEY_MCP_URL, clean.remoteMcpUrl)
             .apply()
     }
 

@@ -16,6 +16,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.Locale
+import kotlin.random.Random
 
 /**
  * Pluggable on-device voice front end. The zero-size default is [SystemSpeechEngine].
@@ -29,9 +30,43 @@ interface WakeWordEngine {
 }
 
 /**
+ * Settings that make Android's SpeechRecognizer as accurate as the network allows.
+ * Shared by the wake loop and push-to-talk.
+ */
+object RecognizerOptions {
+
+    const val COMPLETE_SILENCE_MS = 1500L
+    const val POSSIBLY_COMPLETE_SILENCE_MS = 800L
+    const val MINIMUM_LENGTH_MS = 1200L
+
+    fun buildIntent(context: Context, partialResults: Boolean): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partialResults)
+            // Online recognition is far more accurate. Keep it on unless the user has no network.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                COMPLETE_SILENCE_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                POSSIBLY_COMPLETE_SILENCE_MS
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS,
+                MINIMUM_LENGTH_MS
+            )
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+        }
+}
+
+/**
  * Default engine: Android's built-in SpeechRecognizer. No model is downloaded, so it
- * adds no APK size. It listens in a restart loop and calls [onWake] when the transcript
- * contains the wake phrase.
+ * adds no APK size. It listens in a restart loop, retries transient errors and calls
+ * [onWake] with the words spoken after the wake phrase.
  */
 class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
 
@@ -42,6 +77,7 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
     private var running = false
     private var wakeHandler: ((String) -> Unit)? = null
     private var partialHandler: ((String) -> Unit)? = null
+    private var lastWakeAt = 0L
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -58,23 +94,35 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
                 running = false
                 return
             }
-            restart(delayMs = 900L)
+            val delay = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH,
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 250L
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 700L
+                SpeechRecognizer.ERROR_NETWORK,
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1500L
+                else -> 900L
+            }
+            restart(delay)
         }
 
         override fun onResults(results: Bundle?) {
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull().orEmpty().trim()
+            val text = bestTranscript(results)
             handleTranscript(text)
-            if (running) restart(delayMs = 500L)
+            if (running) restart(delayMs = 250L)
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
-            val text = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull().orEmpty().trim()
+            val text = bestTranscript(partialResults)
             if (text.isEmpty()) return
             partialHandler?.invoke(text)
             if (containsWakePhrase(text)) handleTranscript(text)
         }
+    }
+
+    private fun bestTranscript(bundle: Bundle?): String {
+        val list = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?: return ""
+        return list.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     }
 
     override fun start(onWake: (String) -> Unit, onPartial: (String) -> Unit) {
@@ -103,45 +151,131 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
 
     private fun listen() {
         if (!running) return
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-        }
+        val intent = RecognizerOptions.buildIntent(context, partialResults = true)
         try {
             recognizer?.startListening(intent)
         } catch (t: Throwable) {
             Log.e(TAG, "startListening failed", t)
-            restart(delayMs = 1500L)
+            restart(delayMs = 1200L)
         }
     }
 
     private fun restart(delayMs: Long) {
+        mainHandler.removeCallbacksAndMessages(null)
         mainHandler.postDelayed({ if (running) listen() }, delayMs)
     }
 
     private fun handleTranscript(text: String) {
         if (text.isEmpty() || !containsWakePhrase(text)) return
+        val now = System.currentTimeMillis()
+        if (now - lastWakeAt < WAKE_DEBOUNCE_MS) return
         val command = text
             .replace(WakePhraseRegex, " ")
             .trim()
             .trim(',', '.', '!', '?', ':', ';')
             .trim()
-        if (command.length >= 2) {
-            wakeHandler?.invoke(command)
-        } else {
-            wakeHandler?.invoke("")
-        }
+        if (command.length < 2) return
+        lastWakeAt = now
+        wakeHandler?.invoke(command)
     }
 
     companion object {
         private const val TAG = "AhianSpeech"
+        private const val WAKE_DEBOUNCE_MS = 2500L
         private val WakePhraseRegex = Regex("(?i)\\b(hey|hi|ok|okay)?\\s*ahian\\b")
 
         fun containsWakePhrase(text: String): Boolean =
             WakePhraseRegex.containsMatchIn(text.lowercase(Locale.ROOT))
+    }
+}
+
+/**
+ * Push-to-talk: one short listen that returns a single transcript. This is the reliable
+ * fallback when the always-on loop misses a command.
+ */
+class PushToTalk(private val context: Context) {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var onResult: ((String) -> Unit)? = null
+    private var onError: ((String) -> Unit)? = null
+    private var finished = false
+
+    fun start(onResult: (String) -> Unit, onError: (String) -> Unit = {}) {
+        this.onResult = onResult
+        this.onError = onError
+        finished = false
+        mainHandler.post {
+            val created = SpeechRecognizer.createSpeechRecognizer(context)
+            recognizer = created
+            created.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) = Unit
+                override fun onBeginningOfSpeech() = Unit
+                override fun onRmsChanged(rmsdB: Float) = Unit
+                override fun onBufferReceived(buffer: ByteArray?) = Unit
+                override fun onEndOfSpeech() = Unit
+                override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+                override fun onError(error: Int) {
+                    if (finished) return
+                    finished = true
+                    onError(errorText(error))
+                    release()
+                }
+
+                override fun onResults(results: Bundle?) {
+                    if (finished) return
+                    finished = true
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        .orEmpty()
+                    if (text.isEmpty()) onError("I did not catch that.") else onResult(text)
+                    release()
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) = Unit
+            })
+            try {
+                created.startListening(RecognizerOptions.buildIntent(context, partialResults = false))
+            } catch (t: Throwable) {
+                if (!finished) {
+                    finished = true
+                    onError("The recognizer did not start: ${t.message}")
+                }
+                release()
+            }
+        }
+    }
+
+    fun cancel() {
+        finished = true
+        mainHandler.post { release() }
+    }
+
+    /** Ends the listen window, so results arrive now. */
+    fun finish() {
+        mainHandler.post {
+            runCatching { recognizer?.stopListening() }
+        }
+    }
+
+    private fun release() {
+        recognizer?.let {
+            runCatching { it.stopListening() }
+            runCatching { it.cancel() }
+            runCatching { it.destroy() }
+        }
+        recognizer = null
+    }
+
+    private fun errorText(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_NO_MATCH -> "I did not catch that. Tap again."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I heard nothing. Tap again."
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            "Network problem. Check your connection."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."
+        else -> "Voice input failed (code $error)."
     }
 }
 
@@ -177,7 +311,7 @@ object OnDeviceModelCatalog {
         id = "whisper-tiny.en-q8",
         label = "Whisper tiny.en (quantized, offline STT)",
         approxSizeMb = 45,
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",
+        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-tiny.en",
         fileName = "sherpa-onnx-whisper-tiny.en.tar.bz2",
         note = "Optional. 40-75 MB depending on quantization. Runs fully offline through Sherpa-ONNX."
     )
@@ -252,7 +386,14 @@ class AhianSpeaker(context: Context) {
 
     fun speak(text: String) {
         if (!ready || text.isBlank()) return
-        tts?.speak(text.take(400), TextToSpeech.QUEUE_FLUSH, null, "ahian-speech")
+        tts?.speak(cleanForSpeech(text).take(400), TextToSpeech.QUEUE_FLUSH, null, "ahian-speech")
+    }
+
+    /** Short acknowledgment spoken at once, before the cloud round trip. */
+    fun speakAck() {
+        if (!ready) return
+        val line = ACKS[Random.nextInt(ACKS.size)]
+        tts?.speak(line, TextToSpeech.QUEUE_ADD, null, "ahian-ack")
     }
 
     fun stop() {
@@ -264,5 +405,15 @@ class AhianSpeaker(context: Context) {
         tts?.shutdown()
         tts = null
         ready = false
+    }
+
+    companion object {
+        private val ACKS = listOf("All right, sure.", "On it.", "Sure thing.", "Okay, one moment.")
+
+        /** Drops markdown and JSON decoration so replies sound natural. */
+        fun cleanForSpeech(text: String): String = text
+            .replace(Regex("[`*#>_\\[\\]]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 }

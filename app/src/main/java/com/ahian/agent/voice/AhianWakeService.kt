@@ -15,22 +15,52 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.ahian.agent.MainActivity
 import com.ahian.agent.R
+import com.ahian.agent.data.AhianMemoryDb
+import com.ahian.agent.data.ApiKeyVault
+import com.ahian.agent.llm.AgentEvent
+import com.ahian.agent.llm.AhianAgent
+import com.ahian.agent.llm.LlmClient
+import com.ahian.agent.tools.McpToolRegistry
+import com.ahian.agent.ui.AhianOverlayService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Always-on "Hey Ahian" listener. Runs as a microphone foreground service with a
- * persistent notification. The wake engine is pluggable; the default is the on-device
- * Android SpeechRecognizer.
+ * persistent notification.
+ *
+ * A heard command is not echoed back. It goes straight into the agent loop, so Ahian
+ * really acts on it. A short spoken acknowledgment plays at once while the cloud call
+ * starts, and the final answer is spoken when the work is done.
  */
 class AhianWakeService : Service() {
 
     private lateinit var engine: WakeWordEngine
     private lateinit var speaker: AhianSpeaker
+    private lateinit var vault: ApiKeyVault
+    private lateinit var memory: AhianMemoryDb
+    private lateinit var registry: McpToolRegistry
+    private lateinit var agent: AhianAgent
+    private lateinit var llm: LlmClient
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var commandJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
         speaker = AhianSpeaker(this)
         engine = SystemSpeechEngine(this)
+        vault = ApiKeyVault(this)
+        memory = AhianMemoryDb(this)
+        llm = LlmClient(LlmClient.defaultClient())
+        registry = McpToolRegistry(this, memory, LlmClient.defaultClient())
+        agent = AhianAgent(llm, registry, memory) { registry.installedAppSummary() }
         Log.i(TAG, "Wake service created with ${engine.name}")
     }
 
@@ -42,19 +72,84 @@ class AhianWakeService : Service() {
 
         startInForeground()
         isRunning = true
+        AhianOverlayService.ensureRunning(this)
 
+        startListening()
+
+        return START_STICKY
+    }
+
+    private fun startListening() {
         engine.start(
             onWake = { command ->
                 Log.i(TAG, "Wake phrase detected, command=\"$command\"")
-                speaker.speak(if (command.isBlank()) "Yes?" else "On it.")
-                openAppWithCommand(command)
+                handleCommand(command)
             },
             onPartial = { partial ->
                 if (partial.isNotBlank()) updateNotification("Heard: ${partial.take(48)}")
             }
         )
+    }
 
-        return START_STICKY
+    /** Stops the mic, acknowledges, then runs the agent loop on the heard command. */
+    private fun handleCommand(command: String) {
+        if (command.isBlank()) {
+            speaker.speak("Yes?")
+            return
+        }
+        if (commandJob?.isActive == true) {
+            Log.i(TAG, "Already working, ignoring \"$command\"")
+            return
+        }
+
+        engine.stop()
+        val overlay = AhianOverlayService.instance
+        overlay?.setStatus(AhianOverlayService.Status.THINKING)
+        // Parallel short ack: the user hears something at once, the cloud call runs.
+        speaker.speakAck()
+        updateNotification("Working on: ${command.take(60)}")
+
+        commandJob = scope.launch {
+            val config = vault.load()
+            if (!config.isConfigured) {
+                speaker.speak("Add your API key in the Ahian app first.")
+                return@launch
+            }
+            var finalText = ""
+            try {
+                agent.runCommand(config, command).collect { event ->
+                    when (event) {
+                        is AgentEvent.Log -> updateNotification("Thinking...")
+                        is AgentEvent.Step -> updateNotification("Working: ${event.text.take(56)}")
+                        is AgentEvent.StepResult -> Unit
+                        is AgentEvent.Final -> {
+                            finalText = event.text
+                            overlay?.setStatus(AhianOverlayService.Status.SPEAKING)
+                            overlay?.showCaption(event.text)
+                            speaker.speak(event.text)
+                            updateNotification(event.text.take(80))
+                        }
+                    }
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                Log.e(TAG, "Voice command failed", t)
+                val message = "Something went wrong. ${t.message ?: ""}".trim()
+                speaker.speak(message)
+                updateNotification(message.take(80))
+            } finally {
+                commandJob = null
+                overlay?.setStatus(AhianOverlayService.Status.IDLE)
+                if (isRunning) {
+                    // Wait a moment so Ahian does not hear its own reply.
+                    scope.launch {
+                        kotlinx.coroutines.delay(RESTART_LISTEN_DELAY_MS)
+                        if (isRunning && commandJob == null) startListening()
+                    }
+                }
+            }
+        }
     }
 
     private fun startInForeground() {
@@ -117,24 +212,14 @@ class AhianWakeService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun openAppWithCommand(command: String) {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            putExtra(EXTRA_VOICE_PROMPT, command)
-        }
-        try {
-            startActivity(intent)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Could not open MainActivity", t)
-        }
-    }
-
     override fun onDestroy() {
         try {
             engine.stop()
         } catch (t: Throwable) {
             Log.w(TAG, "Engine stop failed", t)
         }
+        commandJob?.cancel()
+        scope.cancel()
         speaker.shutdown()
         isRunning = false
         super.onDestroy()
@@ -144,6 +229,7 @@ class AhianWakeService : Service() {
 
     companion object {
         private const val TAG = "AhianWake"
+        private const val RESTART_LISTEN_DELAY_MS = 1400L
         const val CHANNEL_ID = "ahian_listening"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.ahian.agent.action.START_LISTENING"

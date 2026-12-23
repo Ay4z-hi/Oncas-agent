@@ -3,6 +3,7 @@ package com.ahian.agent.access
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.content.pm.ResolveInfo
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -10,26 +11,94 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.ahian.agent.ui.AhianOverlayService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Ahian's hands. Every phone action goes through this service: screen reading, taps,
  * typing, scrolling, app launch and the global home/back actions.
  *
  * All public methods return a short plain-text result that is fed back to the LLM.
+ * Taps and scrolls also move the on-screen virtual cursor.
  */
 class AhianAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AhianA11y"
+        private const val HIDE_CURSOR_DELAY_MS = 1800L
+
+        /** Below this score an app name is treated as unknown. */
+        const val MATCH_THRESHOLD = 0.62f
 
         @Volatile
         var instance: AhianAccessibilityService? = null
             private set
 
         fun isConnected(): Boolean = instance != null
+
+        /** Filler words that voice input adds before an app name. */
+        private val FILLER_WORDS = listOf(
+            "could you", "can you", "please", "would you", "go ahead and",
+            "open up", "open", "launch", "start", "run", "show me", "show",
+            "the app", "app", "application", "for me", "now", "quickly"
+        )
+
+        /** Small words that speech-to-text splits inside an app name. */
+        private val SPLIT_WORDS = listOf(" and ", " an ", " in ")
+
+        fun normalize(input: String): String {
+            var s = input.lowercase(Locale.ROOT)
+            s = s.replace(Regex("[^a-z0-9 ]"), " ")
+            for (word in SPLIT_WORDS) s = s.replace(word, "")
+            s = s.replace(Regex("\\s+"), " ").trim()
+            for (filler in FILLER_WORDS) {
+                if (s == filler) return ""
+                if (s.startsWith("$filler ")) s = s.removePrefix("$filler ").trim()
+            }
+            return s.replace(" ", "")
+        }
+
+        /** Classic Levenshtein distance, two rows, no allocation per step. */
+        fun levenshtein(a: String, b: String): Int {
+            if (a == b) return 0
+            if (a.isEmpty()) return b.length
+            if (b.isEmpty()) return a.length
+            var prev = IntArray(b.length + 1) { it }
+            var curr = IntArray(b.length + 1)
+            for (i in 1..a.length) {
+                curr[0] = i
+                for (j in 1..b.length) {
+                    val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                    curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+                }
+                val swap = prev
+                prev = curr
+                curr = swap
+            }
+            return prev[b.length]
+        }
+
+        /** 0f..1f similarity that accepts phonetic speech-to-text mistakes. */
+        fun similarity(query: String, candidate: String): Float {
+            val q = normalize(query)
+            val c = normalize(candidate)
+            if (q.isEmpty() || c.isEmpty()) return 0f
+            if (q == c) return 1f
+            val distance = levenshtein(q, c)
+            val ratio = 1f - distance.toFloat() / maxOf(q.length, c.length)
+            val substringBoost = when {
+                c.contains(q) || q.contains(c) -> 0.75f
+                else -> 0f
+            }
+            val prefixBoost = if (q.length >= 3 && c.startsWith(q.take(3))) 0.2f else 0f
+            return (maxOf(ratio, substringBoost) + prefixBoost).coerceIn(0f, 1f)
+        }
     }
+
+    private val cursorShown = AtomicBoolean(false)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -111,6 +180,9 @@ class AhianAccessibilityService : AccessibilityService() {
         val clickable = findClickableSelfOrAncestor(match) ?: match
         val rect = Rect()
         clickable.getBoundsInScreen(rect)
+        if (rect.width() > 0 && rect.height() > 0) {
+            showCursorAt(rect.centerX().toFloat(), rect.centerY().toFloat(), ripple = true)
+        }
 
         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             return "tapped \"$wanted\""
@@ -121,11 +193,16 @@ class AhianAccessibilityService : AccessibilityService() {
         if (rect.width() <= 0 || rect.height() <= 0) {
             return "error: \"$wanted\" has no visible bounds"
         }
-        tapCoordinates(rect.centerX(), rect.centerY())
+        dispatchTap(rect.centerX(), rect.centerY())
         return "tapped \"$wanted\" by gesture at (${rect.centerX()}, ${rect.centerY()})"
     }
 
     fun tapCoordinates(x: Int, y: Int): String {
+        showCursorAt(x.toFloat(), y.toFloat(), ripple = true)
+        return dispatchTap(x, y)
+    }
+
+    private fun dispatchTap(x: Int, y: Int): String {
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 80L))
@@ -153,9 +230,15 @@ class AhianAccessibilityService : AccessibilityService() {
     }
 
     fun scroll(direction: String): String {
-        val forward = direction.trim().lowercase() != "up" && direction.trim().lowercase() != "back"
+        val forward = direction.trim().lowercase(Locale.ROOT) != "up" &&
+            direction.trim().lowercase(Locale.ROOT) != "back"
         val root = rootInActiveWindow ?: return "error: no active window"
         val scrollable = findScrollable(root)
+        val metrics = resources.displayMetrics
+        val centerX = metrics.widthPixels / 2f
+        val midY = metrics.heightPixels / 2f
+        showCursorAt(centerX, midY, ripple = false)
+
         if (scrollable != null) {
             val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -164,8 +247,6 @@ class AhianAccessibilityService : AccessibilityService() {
             }
         }
         // Gesture fallback for lists the tree does not mark as scrollable.
-        val metrics = resources.displayMetrics
-        val centerX = metrics.widthPixels / 2f
         val fromY = if (forward) metrics.heightPixels * 0.72f else metrics.heightPixels * 0.28f
         val toY = if (forward) metrics.heightPixels * 0.28f else metrics.heightPixels * 0.72f
         val path = Path().apply { moveTo(centerX, fromY); lineTo(centerX, toY) }
@@ -180,36 +261,63 @@ class AhianAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun openAppByName(query: String): String {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) return "error: empty app name"
+    /** Display names of every launchable app, in the launcher order. */
+    fun launchableApps(): List<String> {
         val pm = packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-
         @Suppress("DEPRECATION")
-        val launchables = pm.queryIntentActivities(intent, 0)
+        val list = pm.queryIntentActivities(intent, 0)
+        return list.map { it.loadLabel(pm).toString().trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
 
-        fun labelOf(info: android.content.pm.ResolveInfo): String =
-            info.loadLabel(pm).toString()
+    private fun launchables(): List<ResolveInfo> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        return packageManager.queryIntentActivities(intent, 0)
+    }
 
-        val match = launchables.firstOrNull { labelOf(it).lowercase() == q }
-            ?: launchables.firstOrNull { labelOf(it).lowercase().startsWith(q) }
-            ?: launchables.firstOrNull { labelOf(it).lowercase().contains(q) }
-            ?: launchables.firstOrNull { it.activityInfo.packageName.lowercase().contains(q) }
-            ?: return "error: no app found for \"$query\""
+    /**
+     * Opens an app by loose name. Handles "open gem and i", "geminai" and "son ara"
+     * with substring + Levenshtein scoring, so a misheard transcript still lands.
+     */
+    fun openAppByName(query: String): String {
+        val cleaned = normalize(query)
+        if (cleaned.isEmpty()) return "error: empty app name"
+        val pm = packageManager
+        val apps = launchables()
+
+        data class Candidate(val info: ResolveInfo, val label: String, val score: Float)
+
+        val scored = apps.map { info ->
+            val label = info.loadLabel(pm).toString()
+            val packageName = info.activityInfo.packageName
+            val labelScore = similarity(query, label)
+            val packageScore = similarity(cleaned, packageName.substringAfterLast('.')) * 0.8f
+            Candidate(info, label, maxOf(labelScore, packageScore))
+        }.sortedByDescending { it.score }
+
+        val exact = scored.firstOrNull { normalize(it.label) == cleaned }
+        val best = exact ?: scored.firstOrNull()
+        if (best == null || best.score < MATCH_THRESHOLD) {
+            val close = scored.take(3).joinToString(", ") { it.label }
+            return "error: no app found for \"$query\". Closest installed apps: $close"
+        }
 
         val launch = Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
-            .setClassName(match.activityInfo.packageName, match.activityInfo.name)
+            .setClassName(best.info.activityInfo.packageName, best.info.activityInfo.name)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             launch.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         }
         return try {
             startActivity(launch)
-            "opened ${labelOf(match)}"
+            if (best.label.equals(query.trim(), ignoreCase = true)) "opened ${best.label}"
+            else "opened ${best.label} (matched from \"$query\")"
         } catch (t: Throwable) {
-            "error: could not open ${labelOf(match)}: ${t.message}"
+            "error: could not open ${best.label}: ${t.message}"
         }
     }
 
@@ -221,6 +329,16 @@ class AhianAccessibilityService : AccessibilityService() {
     fun pressBack(): String {
         val ok = performGlobalAction(GLOBAL_ACTION_BACK)
         return if (ok) "pressed back" else "error: back action failed"
+    }
+
+    // ---------------------------------------------------------------- cursor
+
+    private fun showCursorAt(x: Float, y: Float, ripple: Boolean) {
+        val overlay = AhianOverlayService.ensureRunning(this) ?: return
+        cursorShown.set(true)
+        overlay.animateCursorTo(x, y, ripple)
+        // Fade the cursor away when the task has had time to settle.
+        overlay.hideCursorAfter(HIDE_CURSOR_DELAY_MS)
     }
 
     // ---------------------------------------------------------------- helpers
@@ -269,4 +387,5 @@ class AhianAccessibilityService : AccessibilityService() {
         }
         return null
     }
+
 }

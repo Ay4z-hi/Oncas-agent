@@ -1,6 +1,7 @@
 package com.ahian.agent.tools
 
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import com.ahian.agent.access.AhianAccessibilityService
 import com.ahian.agent.data.AhianMemoryDb
@@ -66,6 +67,12 @@ class McpToolRegistry(
     @Volatile
     private var remoteMcpUrl: String = ""
 
+    @Volatile
+    private var cachedApps: String = ""
+
+    @Volatile
+    private var cachedAppsAt: Long = 0L
+
     /**
      * Called before any high-risk tool runs. Return true to allow, false to block.
      * The UI installs this to show a confirmation dialog. Default is "block".
@@ -80,12 +87,37 @@ class McpToolRegistry(
 
     fun hasRemoteMcp(): Boolean = remoteMcpUrl.isNotBlank()
 
+    // ---------------------------------------------------------------- installed apps
+
+    /** Display names of launchable apps, comma separated, cached for a few minutes. */
+    fun installedAppSummary(): String {
+        val now = System.currentTimeMillis()
+        val cached = cachedApps
+        if (cached.isNotEmpty() && now - cachedAppsAt < APP_CACHE_MS) return cached
+        val names = launchableApps()
+        val summary = names.joinToString(", ")
+        cachedApps = summary
+        cachedAppsAt = now
+        return summary
+    }
+
+    fun launchableApps(): List<String> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val list = appContext.packageManager.queryIntentActivities(intent, 0)
+        return list.map { it.loadLabel(appContext.packageManager).toString().trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+    }
+
     // ---------------------------------------------------------------- schemas
 
     fun openAiToolSchemas(): JSONArray {
         val tools = JSONArray()
         tools.put(tool("read_screen_tree", "Read the current screen as compact JSON with visible/clickable/editable nodes.", props { it.put("max_nodes", intProp("Maximum nodes to return (default 80, max 80).")) }, JSONArray()))
-        tools.put(tool("open_app", "Open an installed app by its name or alias.", props { it.put("name", stringProp("App name or alias, e.g. Firefox")) }, JSONArray().put("name")))
+        tools.put(tool("open_app", "Open an installed app by its name or alias. Fuzzy matching accepts speech-to-text typos.", props { it.put("name", stringProp("App name or alias, e.g. Firefox")) }, JSONArray().put("name")))
+        tools.put(tool("list_installed_apps", "List every installed app display name on this phone.", props { }, JSONArray()))
         tools.put(tool("tap_text", "Tap the first UI element whose text or description contains the target.", props { it.put("target", stringProp("Visible text or content description to tap.")) }, JSONArray().put("target")))
         tools.put(tool("tap_coordinates", "Tap a screen point in pixels.", props { it.put("x", intProp("Horizontal pixel.")).put("y", intProp("Vertical pixel.")) }, JSONArray().put("x").put("y")))
         tools.put(tool("type_text", "Type text into the focused editable field using ACTION_SET_TEXT.", props { it.put("text", stringProp("Text to type.")) }, JSONArray().put("text")))
@@ -171,6 +203,7 @@ class McpToolRegistry(
                 val max = args.optInt("max_nodes", 80).coerceIn(10, 80)
                 service.readScreenTreeJson(max)
             }
+            "list_installed_apps" -> installedAppSummary().ifEmpty { "error: no launchable apps found" }
             "open_app" -> {
                 var query = args.optString("name").trim()
                 if (query.isEmpty()) return "error: name must not be empty"
@@ -252,9 +285,10 @@ class McpToolRegistry(
     companion object {
         private const val TAG = "AhianTools"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val APP_CACHE_MS = 5 * 60 * 1000L
         val BUILT_IN_TOOLS = setOf(
-            "read_screen_tree", "open_app", "tap_text", "tap_coordinates", "type_text",
-            "scroll", "press_home", "press_back", "remember_fact", "forget_fact"
+            "read_screen_tree", "open_app", "list_installed_apps", "tap_text", "tap_coordinates",
+            "type_text", "scroll", "press_home", "press_back", "remember_fact", "forget_fact"
         )
     }
 }
