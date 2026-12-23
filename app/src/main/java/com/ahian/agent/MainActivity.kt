@@ -469,14 +469,24 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
         }
 
         AnimatedVisibility(visible = vm.isPushingToTalk) {
-            Text(
-                "Listening for your command...",
-                style = MaterialTheme.typography.labelMedium,
-                color = AhianColors.TextSecondary,
-                modifier = Modifier
-                    .padding(top = 8.dp)
-                    .animateContentSize()
-            )
+            Column(modifier = Modifier.animateContentSize()) {
+                Text(
+                    "Listening...",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AhianColors.Accent,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+                if (vm.liveTranscript.isNotBlank()) {
+                    Text(
+                        text = vm.liveTranscript,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AhianColors.TextSecondary,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .animateContentSize()
+                    )
+                }
+            }
         }
 
         Spacer(Modifier.height(14.dp))
@@ -527,13 +537,14 @@ private fun HoldToTalkButton(vm: AhianViewModel) {
             .pointerInput(Unit) {
                 detectTapGestures(onPress = {
                     vm.startPushToTalk()
+                    // Release ends the listen window; the transcript still arrives.
                     tryAwaitRelease()
                     vm.stopPushToTalk()
                 })
             }
     ) {
         Text(
-            text = if (vm.isPushingToTalk) "Listening" else "Hold",
+            text = if (vm.isPushingToTalk) "Listening..." else "Hold",
             fontSize = 13.sp,
             color = if (vm.isPushingToTalk) AhianColors.Background else AhianColors.TextPrimary,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)

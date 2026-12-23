@@ -25,7 +25,11 @@ import kotlin.random.Random
  */
 interface WakeWordEngine {
     val name: String
-    fun start(onWake: (String) -> Unit, onPartial: (String) -> Unit)
+    fun start(
+        onWake: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        onError: (String) -> Unit = {}
+    )
     fun stop()
 }
 
@@ -77,6 +81,7 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
     private var running = false
     private var wakeHandler: ((String) -> Unit)? = null
     private var partialHandler: ((String) -> Unit)? = null
+    private var errorHandler: ((String) -> Unit)? = null
     private var lastWakeAt = 0L
 
     private val listener = object : RecognitionListener {
@@ -89,6 +94,9 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
 
         override fun onError(error: Int) {
             if (!running) return
+            val label = errorLabel(error)
+            errorHandler?.invoke("Speech recognizer error: $label")
+            Log.w(TAG, "Recognizer error: $label")
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 Log.w(TAG, "Microphone permission is missing, stopping")
                 running = false
@@ -125,9 +133,14 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
         return list.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     }
 
-    override fun start(onWake: (String) -> Unit, onPartial: (String) -> Unit) {
+    override fun start(
+        onWake: (String) -> Unit,
+        onPartial: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
         wakeHandler = onWake
         partialHandler = onPartial
+        errorHandler = onError
         running = true
         mainHandler.post {
             if (recognizer == null) {
@@ -139,12 +152,14 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
         }
     }
 
+    /** Stops and destroys the recognizer on the main looper, releasing the microphone. */
     override fun stop() {
         running = false
+        mainHandler.removeCallbacksAndMessages(null)
         mainHandler.post {
-            recognizer?.stopListening()
-            recognizer?.cancel()
-            recognizer?.destroy()
+            runCatching { recognizer?.stopListening() }
+            runCatching { recognizer?.cancel() }
+            runCatching { recognizer?.destroy() }
             recognizer = null
         }
     }
@@ -169,11 +184,7 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
         if (text.isEmpty() || !containsWakePhrase(text)) return
         val now = System.currentTimeMillis()
         if (now - lastWakeAt < WAKE_DEBOUNCE_MS) return
-        val command = text
-            .replace(WakePhraseRegex, " ")
-            .trim()
-            .trim(',', '.', '!', '?', ':', ';')
-            .trim()
+        val command = stripWakePhrase(text)
         if (command.length < 2) return
         lastWakeAt = now
         wakeHandler?.invoke(command)
@@ -182,10 +193,39 @@ class SystemSpeechEngine(private val context: Context) : WakeWordEngine {
     companion object {
         private const val TAG = "AhianSpeech"
         private const val WAKE_DEBOUNCE_MS = 2500L
-        private val WakePhraseRegex = Regex("(?i)\\b(hey|hi|ok|okay)?\\s*ahian\\b")
+
+        /**
+         * Every common speech-to-text spelling of the name, with an optional greeting.
+         * "hey ahian", "ahiyan", "aayan", "ayon", "hey iyan" and "hi ahian" all wake it.
+         */
+        private val WakePhraseRegex = Regex(
+            "(?i)\\b(?:(?:hey|hi|ok|okay|hello)\\s+)?" +
+                "(?:ahian|aahian|ahiyaan|ahiyan|ahyan|aayan|aaiyan|aiyan|ayon|eyon|iyan|ayaan)\\b"
+        )
 
         fun containsWakePhrase(text: String): Boolean =
-            WakePhraseRegex.containsMatchIn(text.lowercase(Locale.ROOT))
+            WakePhraseRegex.containsMatchIn(text)
+
+        /** Removes the wake phrase and trims what the user actually asked. */
+        fun stripWakePhrase(text: String): String = text
+            .replace(WakePhraseRegex, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim(',', '.', '!', '?', ':', ';', '-')
+            .trim()
+
+        fun errorLabel(error: Int): String = when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "audio recording error ($error)"
+            SpeechRecognizer.ERROR_CLIENT -> "client side error ($error)"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphone permission missing ($error)"
+            SpeechRecognizer.ERROR_NETWORK -> "network error ($error)"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network timeout ($error)"
+            SpeechRecognizer.ERROR_NO_MATCH -> "no match ($error)"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy ($error)"
+            SpeechRecognizer.ERROR_SERVER -> "server error ($error)"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "speech timeout ($error)"
+            else -> "error code $error"
+        }
     }
 }
 
@@ -199,11 +239,17 @@ class PushToTalk(private val context: Context) {
     private var recognizer: SpeechRecognizer? = null
     private var onResult: ((String) -> Unit)? = null
     private var onError: ((String) -> Unit)? = null
+    private var onPartial: ((String) -> Unit)? = null
     private var finished = false
 
-    fun start(onResult: (String) -> Unit, onError: (String) -> Unit = {}) {
+    fun start(
+        onResult: (String) -> Unit,
+        onError: (String) -> Unit = {},
+        onPartial: (String) -> Unit = {}
+    ) {
         this.onResult = onResult
         this.onError = onError
+        this.onPartial = onPartial
         finished = false
         mainHandler.post {
             val created = SpeechRecognizer.createSpeechRecognizer(context)
@@ -234,10 +280,17 @@ class PushToTalk(private val context: Context) {
                     release()
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) = Unit
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val text = partialResults
+                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull { it.isNotBlank() }
+                        ?.trim()
+                        .orEmpty()
+                    if (text.isNotEmpty()) onPartial?.invoke(text)
+                }
             })
             try {
-                created.startListening(RecognizerOptions.buildIntent(context, partialResults = false))
+                created.startListening(RecognizerOptions.buildIntent(context, partialResults = true))
             } catch (t: Throwable) {
                 if (!finished) {
                     finished = true
@@ -267,11 +320,12 @@ class PushToTalk(private val context: Context) {
             runCatching { it.destroy() }
         }
         recognizer = null
+        onPartial = null
     }
 
     private fun errorText(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_NO_MATCH -> "I did not catch that. Tap again."
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I heard nothing. Tap again."
+        SpeechRecognizer.ERROR_NO_MATCH -> "I did not catch that. Hold the button and speak again."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I heard nothing. Hold the button and speak again."
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
             "Network problem. Check your connection."
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is missing."

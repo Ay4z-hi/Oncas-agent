@@ -28,10 +28,13 @@ class AhianAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "AhianA11y"
-        private const val HIDE_CURSOR_DELAY_MS = 1800L
+        private const val NAV_GLIDE_WAIT_MS = 200L
 
         /** Below this score an app name is treated as unknown. */
         const val MATCH_THRESHOLD = 0.62f
+
+        /** Duration of one swipe gesture, and of the cursor glide along it. */
+        private const val SWIPE_DURATION_MS = 400L
 
         @Volatile
         var instance: AhianAccessibilityService? = null
@@ -181,7 +184,7 @@ class AhianAccessibilityService : AccessibilityService() {
         val rect = Rect()
         clickable.getBoundsInScreen(rect)
         if (rect.width() > 0 && rect.height() > 0) {
-            showCursorAt(rect.centerX().toFloat(), rect.centerY().toFloat(), ripple = true)
+            glideTo(rect.centerX().toFloat(), rect.centerY().toFloat(), ripple = true)
         }
 
         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
@@ -198,7 +201,7 @@ class AhianAccessibilityService : AccessibilityService() {
     }
 
     fun tapCoordinates(x: Int, y: Int): String {
-        showCursorAt(x.toFloat(), y.toFloat(), ripple = true)
+        glideTo(x.toFloat(), y.toFloat(), ripple = true)
         return dispatchTap(x, y)
     }
 
@@ -237,9 +240,9 @@ class AhianAccessibilityService : AccessibilityService() {
         val metrics = resources.displayMetrics
         val centerX = metrics.widthPixels / 2f
         val midY = metrics.heightPixels / 2f
-        showCursorAt(centerX, midY, ripple = false)
 
         if (scrollable != null) {
+            glideTo(centerX, midY, ripple = false)
             val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
             if (scrollable.performAction(action)) {
@@ -249,11 +252,17 @@ class AhianAccessibilityService : AccessibilityService() {
         // Gesture fallback for lists the tree does not mark as scrollable.
         val fromY = if (forward) metrics.heightPixels * 0.72f else metrics.heightPixels * 0.28f
         val toY = if (forward) metrics.heightPixels * 0.28f else metrics.heightPixels * 0.72f
+        val overlay = AhianOverlayService.ensureRunning(this)
+        overlay?.glideCursorToAwait(centerX, fromY, ripple = false)
         val path = Path().apply { moveTo(centerX, fromY); lineTo(centerX, toY) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 260L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
             .build()
         val dispatched = dispatchGesture(gesture, null, null)
+        // The pointer travels along the same vector while the swipe runs.
+        overlay?.glideCursorAlongAwait(
+            centerX, fromY, centerX, toY, durationMs = SWIPE_DURATION_MS
+        )
         return if (dispatched) {
             if (forward) "scrolled down by swipe" else "scrolled up by swipe"
         } else {
@@ -322,23 +331,38 @@ class AhianAccessibilityService : AccessibilityService() {
     }
 
     fun pressHome(): String {
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+        glideTo(metrics.widthPixels / 2f, metrics.heightPixels - 48f * density, ripple = true)
+        sleepQuietly(NAV_GLIDE_WAIT_MS)
         val ok = performGlobalAction(GLOBAL_ACTION_HOME)
         return if (ok) "pressed home" else "error: home action failed"
     }
 
     fun pressBack(): String {
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+        glideTo(metrics.widthPixels - 32f * density, metrics.heightPixels - 48f * density, ripple = true)
+        sleepQuietly(NAV_GLIDE_WAIT_MS)
         val ok = performGlobalAction(GLOBAL_ACTION_BACK)
         return if (ok) "pressed back" else "error: back action failed"
     }
 
     // ---------------------------------------------------------------- cursor
 
-    private fun showCursorAt(x: Float, y: Float, ripple: Boolean) {
-        val overlay = AhianOverlayService.ensureRunning(this) ?: return
+    /**
+     * Glides the pointer to the target and waits for it to land. Returns true when the
+     * pointer reached the point, or when there is no overlay permission (the action
+     * still runs, it just has no visual).
+     */
+    private fun glideTo(x: Float, y: Float, ripple: Boolean): Boolean {
+        val overlay = AhianOverlayService.ensureRunning(this) ?: return false
         cursorShown.set(true)
-        overlay.animateCursorTo(x, y, ripple)
-        // Fade the cursor away when the task has had time to settle.
-        overlay.hideCursorAfter(HIDE_CURSOR_DELAY_MS)
+        return overlay.glideCursorToAwait(x, y, ripple)
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        runCatching { Thread.sleep(ms) }
     }
 
     // ---------------------------------------------------------------- helpers

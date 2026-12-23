@@ -8,12 +8,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.ahian.agent.agent.AgentController
 import com.ahian.agent.data.AhianMemoryDb
 import com.ahian.agent.data.ApiKeyVault
 import com.ahian.agent.data.LlmProvider
 import com.ahian.agent.data.MemoryFact
 import com.ahian.agent.data.VaultConfig
-import com.ahian.agent.llm.AgentEvent
 import com.ahian.agent.llm.AhianAgent
 import com.ahian.agent.llm.LlmClient
 import com.ahian.agent.tools.McpToolRegistry
@@ -21,9 +21,8 @@ import com.ahian.agent.tools.SafetyInterceptor
 import com.ahian.agent.voice.AhianSpeaker
 import com.ahian.agent.voice.AhianWakeService
 import com.ahian.agent.voice.PushToTalk
+import com.ahian.agent.voice.SystemSpeechEngine
 import kotlinx.coroutines.CancellableContinuation
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
@@ -40,7 +39,7 @@ data class RiskRequest(
     val continuation: CancellableContinuation<Boolean>
 )
 
-class AhianViewModel(app: Application) : AndroidViewModel(app) {
+class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.Listener {
 
     private val vault = ApiKeyVault(app)
     private val memoryDb = AhianMemoryDb(app)
@@ -64,6 +63,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
     var fetchingModels by mutableStateOf(false)
     var showModelSheet by mutableStateOf(false)
     var isPushingToTalk by mutableStateOf(false)
+    var liveTranscript by mutableStateOf("")
 
     var providerLabel by mutableStateOf(LlmProvider.OPENAI.label)
     var apiKey by mutableStateOf("")
@@ -75,14 +75,22 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
     var newFactKey by mutableStateOf("")
     var newFactValue by mutableStateOf("")
 
-    private var agentJob: Job? = null
-    private var hideCursorJob: Job? = null
-
     init {
         loadConfig()
         refreshFacts()
         installSafetyGate()
+        // One runner for the Run button, push-to-talk and the wake service.
+        AgentController.configure(app, agent, speaker)
+        AgentController.addListener(this)
         logLine("AHAIN", "Ready. Set up permissions, then add your API key on the BYOK tab.")
+    }
+
+    override fun onLog(tag: String, text: String) {
+        logLine(tag, text)
+    }
+
+    override fun onRunning(running: Boolean) {
+        isRunning = running
     }
 
     // ------------------------------------------------------------------ config
@@ -245,65 +253,20 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
         request.continuation.resume(approved)
     }
 
+    /** Typed Run button and voice both land here, then in the shared runner. */
     fun runCommand(text: String = command, spoken: Boolean = false) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || isRunning) return
+        if (trimmed.isEmpty() || AgentController.isRunning) return
         if (pendingRisk != null) {
             configStatus = "Answer the pending confirmation first."
             return
         }
-        val config = currentConfig()
-        if (!config.isConfigured) {
-            val message = "Add a provider, API key, base URL and model on the BYOK tab first."
-            logLine("AHAIN", message)
-            if (spoken) speaker.speak(message)
-            return
-        }
-        command = ""
-        isRunning = true
-        logLine("YOU", trimmed)
-
-        // Short local acknowledgment in parallel with the cloud call.
-        if (spoken) speaker.speakAck()
-        AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.THINKING)
-        showCursor()
-
-        agentJob = viewModelScope.launch {
-            try {
-                agent.runCommand(config, trimmed).collect { event ->
-                    when (event) {
-                        is AgentEvent.Log -> logLine("AHAIN", event.text)
-                        is AgentEvent.Step -> logLine("TOOL", event.text)
-                        is AgentEvent.StepResult -> logLine("RESULT", "${event.tool} -> ${event.result.take(600)}")
-                        is AgentEvent.Final -> {
-                            logLine("AHAIN", event.text)
-                            AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.SPEAKING)
-                            AhianOverlayService.instance?.showCaption(event.text)
-                            speaker.speak(event.text)
-                            hideCursorSoon()
-                        }
-                    }
-                }
-            } catch (c: CancellationException) {
-                logLine("AHAIN", "Stopped.")
-                throw c
-            } catch (t: Throwable) {
-                Log.e("AhianViewModel", "Agent run failed", t)
-                logLine("ERROR", t.message ?: t.javaClass.simpleName)
-            } finally {
-                isRunning = false
-                hideCursorSoon()
-                AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
-            }
-        }
+        if (command == trimmed) command = ""
+        AgentController.runCommand(trimmed, currentConfig(), spoken)
     }
 
     fun stopAgent() {
-        agentJob?.cancel()
-        agentJob = null
-        isRunning = false
-        AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
-        AhianOverlayService.instance?.hideCursor()
+        AgentController.stop()
     }
 
     // ------------------------------------------------------------------ voice
@@ -327,26 +290,41 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Push-to-talk: one listen, then the transcript runs as a command. */
     fun startPushToTalk() {
-        if (isPushingToTalk || isRunning) return
+        if (isPushingToTalk || AgentController.isRunning) return
         isPushingToTalk = true
+        liveTranscript = ""
         logLine("VOICE", "Listening. Speak your command.")
-        AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.LISTENING)
+        AhianOverlayService.ensureRunning(getApplication())
+            ?.setStatus(AhianOverlayService.Status.LISTENING)
         pushToTalk.start(
             onResult = { text ->
                 isPushingToTalk = false
+                val cleaned = SystemSpeechEngine.stripWakePhrase(text)
+                val spokenCommand = cleaned.ifBlank { text.trim() }
+                liveTranscript = ""
                 logLine("VOICE", "Heard: $text")
-                runCommand(text, spoken = true)
+                if (spokenCommand.length < 2) {
+                    logLine("VOICE", "No command in that transcript.")
+                    AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
+                } else {
+                    runCommand(spokenCommand, spoken = true)
+                }
             },
             onError = { message ->
                 isPushingToTalk = false
+                liveTranscript = ""
                 logLine("VOICE", message)
                 AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
+            },
+            onPartial = { partial ->
+                liveTranscript = partial
             }
         )
     }
 
     /** Release of the hold-to-talk button: end the window, keep waiting for the text. */
     fun stopPushToTalk() {
+        // Keep the "Listening" state until the recognizer returns the final text.
         if (!isPushingToTalk) return
         pushToTalk.finish()
     }
@@ -354,6 +332,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelPushToTalk() {
         if (!isPushingToTalk) return
         isPushingToTalk = false
+        liveTranscript = ""
         pushToTalk.cancel()
         AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
     }
@@ -368,20 +347,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun showCursor() {
-        hideCursorJob?.cancel()
-        val width = getApplication<Application>().resources.displayMetrics.widthPixels
-        val height = getApplication<Application>().resources.displayMetrics.heightPixels
-        AhianOverlayService.ensureRunning(getApplication())
-            ?.animateCursorTo(width * 0.5f, height * 0.5f, showRipple = false)
-    }
-
-    private fun hideCursorSoon() {
-        val overlay = AhianOverlayService.instance ?: return
-        hideCursorJob?.cancel()
-        hideCursorJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(1400L)
-            overlay.hideCursor()
-        }
+        AhianOverlayService.ensureRunning(getApplication())?.beginSession()
     }
 
     // ------------------------------------------------------------------ log
@@ -400,9 +366,9 @@ class AhianViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         super.onCleared()
-        agentJob?.cancel()
+        AgentController.removeListener(this)
         pushToTalk.cancel()
-        speaker.shutdown()
+        AgentController.stop()
     }
 
     /** Used by the UI to show tool arguments in the confirmation dialog. */

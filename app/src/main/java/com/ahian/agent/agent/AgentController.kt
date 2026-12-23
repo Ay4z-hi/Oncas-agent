@@ -1,0 +1,160 @@
+package com.ahian.agent.agent
+
+import android.content.Context
+import android.util.Log
+import com.ahian.agent.data.VaultConfig
+import com.ahian.agent.llm.AgentEvent
+import com.ahian.agent.llm.AhianAgent
+import com.ahian.agent.ui.AhianOverlayService
+import com.ahian.agent.voice.AhianSpeaker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * One command runner for the whole app. The Run button, push-to-talk and the
+ * "Hey Ahian" service all call [runCommand], so typed and spoken commands take the
+ * exact same path: overlay session, short ack, cloud agent loop and tool calls.
+ */
+object AgentController {
+
+    interface Listener {
+        /** A new line for the live log. */
+        fun onLog(tag: String, text: String) = Unit
+
+        /** The agent started or stopped. */
+        fun onRunning(running: Boolean) = Unit
+
+        /** The agent spoke its final answer. */
+        fun onFinal(text: String) = Unit
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val listeners = CopyOnWriteArrayList<Listener>()
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var agent: AhianAgent? = null
+
+    @Volatile
+    private var speaker: AhianSpeaker? = null
+
+    @Volatile
+    private var job: Job? = null
+
+    @Volatile
+    var isRunning: Boolean = false
+        private set
+
+    /** Wires the current agent, speaker and application context. */
+    fun configure(context: Context, agent: AhianAgent, speaker: AhianSpeaker) {
+        appContext = context.applicationContext
+        this.agent = agent
+        this.speaker = speaker
+    }
+
+    fun addListener(listener: Listener) {
+        if (!listeners.contains(listener)) listeners.add(listener)
+    }
+
+    fun removeListener(listener: Listener) {
+        listeners.remove(listener)
+    }
+
+    fun log(tag: String, text: String) {
+        Log.i(TAG, "$tag: $text")
+        listeners.forEach { listener -> runCatching { listener.onLog(tag, text) } }
+    }
+
+    /**
+     * Runs one command. Returns false when a command is already running, the config
+     * is incomplete, or the runner is not configured yet.
+     */
+    fun runCommand(command: String, config: VaultConfig, spoken: Boolean): Boolean {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return false
+        if (isRunning) {
+            log("AHAIN", "Still working on the last command.")
+            return false
+        }
+        val runner = agent
+        val context = appContext
+        if (runner == null || context == null) {
+            log("ERROR", "The agent is not ready yet. Open the Ahian app once.")
+            return false
+        }
+        if (!config.isConfigured) {
+            val message = "Add a provider, API key, base URL and model on the BYOK tab first."
+            log("AHAIN", message)
+            if (spoken) speaker?.speak(message)
+            return false
+        }
+
+        isRunning = true
+        notifyRunning(true)
+        log("YOU", trimmed)
+        if (spoken) speaker?.speakAck()
+
+        // Overlay session: ring, caption, cursor at the screen center.
+        val overlay = AhianOverlayService.ensureRunning(context)
+        overlay?.beginSession()
+
+        job = scope.launch {
+            try {
+                runner.runCommand(config, trimmed).collect { event ->
+                    when (event) {
+                        is AgentEvent.Log -> log("AHAIN", event.text)
+                        is AgentEvent.Step -> log("TOOL", event.text)
+                        is AgentEvent.StepResult -> log("RESULT", "${event.tool} -> ${event.result.take(600)}")
+                        is AgentEvent.Final -> {
+                            log("AHAIN", event.text)
+                            overlay?.setStatus(AhianOverlayService.Status.SPEAKING)
+                            overlay?.showCaption(event.text)
+                            speaker?.speak(event.text)
+                            notifyFinal(event.text)
+                        }
+                    }
+                }
+            } catch (c: CancellationException) {
+                log("AHAIN", "Stopped.")
+                throw c
+            } catch (t: Throwable) {
+                Log.e(TAG, "Agent run failed", t)
+                log("ERROR", t.message ?: t.javaClass.simpleName)
+            } finally {
+                isRunning = false
+                job = null
+                overlay?.setStatus(AhianOverlayService.Status.IDLE)
+                overlay?.endSession()
+                notifyRunning(false)
+            }
+        }
+        return true
+    }
+
+    fun stop() {
+        job?.cancel()
+        job = null
+        isRunning = false
+        val overlay = appContext?.let { AhianOverlayService.instance }
+        overlay?.setStatus(AhianOverlayService.Status.IDLE)
+        overlay?.hideCursor()
+        notifyRunning(false)
+    }
+
+    private fun notifyRunning(running: Boolean) {
+        listeners.forEach { listener -> runCatching { listener.onRunning(running) } }
+    }
+
+    private fun notifyFinal(text: String) {
+        listeners.forEach { listener -> runCatching { listener.onFinal(text) } }
+    }
+
+    private const val TAG = "AhianAgentRunner"
+}

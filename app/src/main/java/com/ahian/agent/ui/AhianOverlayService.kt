@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Rect
@@ -17,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
@@ -26,12 +28,16 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Untouchable overlay: a thin ring around the front camera, a 50% opacity caption of what
  * Ahian says, and a virtual mouse pointer that follows Ahian's taps.
  *
  * The window is FLAG_NOT_TOUCHABLE, so every touch goes straight to the app underneath.
+ * Every view update and every animator runs on the main looper.
  */
 class AhianOverlayService : Service() {
 
@@ -40,7 +46,16 @@ class AhianOverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private var overlayView: AhianOverlayView? = null
     private val handler = Handler(Looper.getMainLooper())
-    private val idleFade = Runnable { overlayView?.fadeRingOut(); overlayView?.fadeCaptionOut() }
+
+    private val idleFade = Runnable {
+        overlayView?.fadeRingOut()
+        overlayView?.fadeCaptionOut()
+    }
+    private val sessionFade = Runnable {
+        overlayView?.fadeCursorOut()
+        overlayView?.fadeRingOut()
+        overlayView?.fadeCaptionOut()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -103,6 +118,31 @@ class AhianOverlayService : Service() {
 
     // ------------------------------------------------------------------ public API
 
+    /**
+     * Starts a command session: ring on, cursor spawned at the screen center and faded
+     * in. The cursor stays visible until [endSession] is called.
+     */
+    fun beginSession() {
+        handler.post {
+            addOverlay()
+            val view = overlayView ?: return@post
+            handler.removeCallbacks(idleFade)
+            handler.removeCallbacks(sessionFade)
+            view.breathe(1100L)
+            view.fadeRingIn()
+            view.showCursorAtCenter()
+        }
+    }
+
+    /** Ends a command session: the cursor and the ring fade out 2 seconds later. */
+    fun endSession() {
+        handler.post {
+            handler.removeCallbacks(idleFade)
+            handler.removeCallbacks(sessionFade)
+            handler.postDelayed(sessionFade, SESSION_FADE_DELAY_MS)
+        }
+    }
+
     fun setStatus(status: Status) {
         val view = overlayView ?: return
         handler.post {
@@ -139,6 +179,7 @@ class AhianOverlayService : Service() {
         }
     }
 
+    /** Fire-and-forget glide. */
     fun animateCursorTo(x: Float, y: Float, showRipple: Boolean) {
         val view = overlayView ?: return
         handler.post { view.moveCursor(x, y, showRipple) }
@@ -151,30 +192,83 @@ class AhianOverlayService : Service() {
 
     fun hideCursorAfter(delayMs: Long) {
         val view = overlayView ?: return
-        handler.postDelayed({ view.fadeCursorOut() }, delayMs)
+        handler.postDelayed({
+            handler.removeCallbacks(sessionFade)
+            view.fadeCursorOut()
+        }, delayMs)
     }
 
-    /** Starts the overlay and draws both the ring and the cursor once. */
+    /**
+     * Glides the cursor to the target and blocks the calling (background) thread until
+     * the pointer arrives, or until [timeoutMs] passes. The tap is fired only after the
+     * cursor is on the target. Returns false if the overlay is not available.
+     */
+    fun glideCursorToAwait(
+        x: Float,
+        y: Float,
+        ripple: Boolean = true,
+        timeoutMs: Long = CURSOR_TIMEOUT_MS
+    ): Boolean {
+        val view = overlayView ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.moveCursor(x, y, ripple)
+            return true
+        }
+        val latch = CountDownLatch(1)
+        handler.post {
+            handler.removeCallbacks(sessionFade)
+            view.moveCursor(x, y, ripple) { latch.countDown() }
+        }
+        return runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+    }
+
+    /**
+     * Moves the cursor along a straight line (a swipe vector) and blocks until it lands.
+     * Used together with dispatchGesture so the pointer and the gesture move in lockstep.
+     */
+    fun glideCursorAlongAwait(
+        fromX: Float,
+        fromY: Float,
+        toX: Float,
+        toY: Float,
+        durationMs: Long = SWIPE_GLIDE_MS,
+        timeoutMs: Long = CURSOR_TIMEOUT_MS
+    ): Boolean {
+        val view = overlayView ?: return false
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            view.moveCursorAlong(fromX, fromY, toX, toY, durationMs, null)
+            return true
+        }
+        val latch = CountDownLatch(1)
+        handler.post {
+            handler.removeCallbacks(sessionFade)
+            view.moveCursorAlong(fromX, fromY, toX, toY, durationMs) { latch.countDown() }
+        }
+        return runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+    }
+
+    /** Starts the overlay and draws the ring, the caption and the cursor once. */
     fun preview() {
         addOverlay()
         val view = overlayView ?: return
         handler.removeCallbacks(idleFade)
+        handler.removeCallbacks(sessionFade)
         view.breathe(1500L)
         view.fadeRingIn()
         view.setCaption("Ahian is here. Say Hey Ahian.")
         val width = view.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val height = view.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        view.moveCursor(width * 0.5f, height * 0.55f, showRipple = true)
-        handler.postDelayed({ view.fadeCursorOut() }, 2600L)
-        handler.postDelayed(idleFade, 3600L)
+        view.showCursorAtCenter()
+        view.moveCursor(width * 0.5f, height * 0.62f, showRipple = true)
+        handler.postDelayed({ view.fadeCursorOut() }, 3000L)
+        handler.postDelayed(idleFade, 4000L)
     }
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ view
 
     private class AhianOverlayView(context: Context) : View(context) {
 
         private val density = resources.displayMetrics.density
-        private val scaledDensity = density * resources.configuration.fontScale
 
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -182,25 +276,39 @@ class AhianOverlayService : Service() {
             color = RING_COLOR
             strokeCap = Paint.Cap.ROUND
         }
+        private val scaledDensity = density * resources.configuration.fontScale
         private val captionPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = TEXT_COLOR
             textSize = 14f * scaledDensity
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             letterSpacing = 0.005f
         }
-        private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val pointerFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = CURSOR_COLOR
         }
-        private val cursorOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val pointerOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.25f * density
+            strokeWidth = 1.5f * density
+            strokeJoin = Paint.Join.ROUND
             color = OUTLINE_COLOR
         }
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.5f * density
             color = CURSOR_COLOR
+        }
+
+        /** Flat pointer arrow, tip at (0,0), about 26dp tall. */
+        private val pointerPath = Path().apply {
+            moveTo(0f, 0f)
+            lineTo(0f, 25f * density)
+            lineTo(6f * density, 19f * density)
+            lineTo(9.5f * density, 26f * density)
+            lineTo(13.5f * density, 24.2f * density)
+            lineTo(10f * density, 17.4f * density)
+            lineTo(18f * density, 17f * density)
+            close()
         }
 
         private var ringAlpha = 0f
@@ -212,6 +320,8 @@ class AhianOverlayService : Service() {
         private var cursorAlpha = 0f
         private var rippleProgress = -1f
         private var breath: ValueAnimator? = null
+        private var moveAnimator: ValueAnimator? = null
+        private var rippleAnimator: ValueAnimator? = null
         private var captionLayout: StaticLayout? = null
         private var captionLayoutWidth = 0
 
@@ -321,28 +431,109 @@ class AhianOverlayService : Service() {
             }
         }
 
-        fun moveCursor(targetX: Float, targetY: Float, showRipple: Boolean) {
-            val startX = if (cursorAlpha > 0.05f) cursorX else targetX
-            val startY = if (cursorAlpha > 0.05f) cursorY else targetY - 36f * density
+        /** Puts the pointer at the screen center and fades it in. */
+        fun showCursorAtCenter() {
+            moveAnimator?.cancel()
+            val centerX = (width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) / 2f
+            val centerY = (height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) / 2f
+            cursorX = centerX
+            cursorY = centerY
+            cursorAlpha = 0f
+            rippleProgress = -1f
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 260
+                duration = 200
+                addUpdateListener {
+                    cursorAlpha = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        /**
+         * Glides the pointer from its current point to the target, then plays the tap
+         * ripple. [onArrive] runs on the main thread when the pointer reached the target.
+         */
+        fun moveCursor(
+            targetX: Float,
+            targetY: Float,
+            showRipple: Boolean,
+            durationMs: Long = CURSOR_GLIDE_MS,
+            onArrive: (() -> Unit)? = null
+        ) {
+            moveAnimator?.cancel()
+            if (cursorAlpha <= 0.01f) {
+                // The pointer is hidden: fade it in where it already is (usually center).
+                if (cursorX == 0f && cursorY == 0f) showCursorAtCenter()
+            }
+            val startX = cursorX
+            val startY = cursorY
+            moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs.coerceIn(80L, 1200L)
                 interpolator = DecelerateInterpolator()
                 addUpdateListener {
                     val f = it.animatedValue as Float
                     cursorX = startX + (targetX - startX) * f
                     cursorY = startY + (targetY - startY) * f
+                    cursorAlpha = maxOf(cursorAlpha, minOf(1f, f * 3f))
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        cursorX = targetX
+                        cursorY = targetY
+                        cursorAlpha = 1f
+                        invalidate()
+                        if (showRipple) startRipple()
+                        onArrive?.invoke()
+                    }
+                })
+                start()
+            }
+        }
+
+        /** Moves the pointer along a straight line, used for swipe gestures. */
+        fun moveCursorAlong(
+            fromX: Float,
+            fromY: Float,
+            toX: Float,
+            toY: Float,
+            durationMs: Long,
+            onArrive: (() -> Unit)?
+        ) {
+            moveAnimator?.cancel()
+            cursorX = fromX
+            cursorY = fromY
+            cursorAlpha = 1f
+            invalidate()
+            moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = durationMs.coerceIn(80L, 1200L)
+                interpolator = LinearInterpolator()
+                addUpdateListener {
+                    val f = it.animatedValue as Float
+                    cursorX = fromX + (toX - fromX) * f
+                    cursorY = fromY + (toY - fromY) * f
                     cursorAlpha = maxOf(cursorAlpha, f)
                     invalidate()
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        cursorX = toX
+                        cursorY = toY
+                        cursorAlpha = 1f
+                        invalidate()
+                        onArrive?.invoke()
+                    }
+                })
                 start()
             }
-            if (showRipple) startRipple()
         }
 
         private fun startRipple() {
-            ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 380
-                startDelay = 200
+            rippleAnimator?.cancel()
+            rippleProgress = 0f
+            rippleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 420
                 addUpdateListener {
                     rippleProgress = it.animatedValue as Float
                     invalidate()
@@ -359,6 +550,7 @@ class AhianOverlayService : Service() {
 
         fun fadeCursorOut() {
             if (cursorAlpha <= 0f) return
+            moveAnimator?.cancel()
             ValueAnimator.ofFloat(cursorAlpha, 0f).apply {
                 duration = 260
                 addUpdateListener {
@@ -408,14 +600,17 @@ class AhianOverlayService : Service() {
             if (cursorAlpha <= 0.01f) return
             val alpha = (cursorAlpha * 255).toInt().coerceIn(0, 255)
             if (rippleProgress >= 0f) {
-                val rippleRadius = (8f + 26f * rippleProgress) * density
-                ripplePaint.alpha = ((1f - rippleProgress) * 0.65f * 255).toInt().coerceIn(0, 255)
+                val rippleRadius = (10f + 30f * rippleProgress) * density
+                ripplePaint.alpha = ((1f - rippleProgress) * 0.7f * 255).toInt().coerceIn(0, 255)
                 canvas.drawCircle(cursorX, cursorY, rippleRadius, ripplePaint)
             }
-            cursorOutline.alpha = alpha
-            canvas.drawCircle(cursorX, cursorY, 9.5f * density, cursorOutline)
-            cursorFill.alpha = alpha
-            canvas.drawCircle(cursorX, cursorY, 4.5f * density, cursorFill)
+            canvas.save()
+            canvas.translate(cursorX, cursorY)
+            pointerFill.alpha = alpha
+            pointerOutline.alpha = alpha
+            canvas.drawPath(pointerPath, pointerFill)
+            canvas.drawPath(pointerPath, pointerOutline)
+            canvas.restore()
         }
 
         companion object {
@@ -430,6 +625,10 @@ class AhianOverlayService : Service() {
     companion object {
         private const val TAG = "AhianOverlay"
         private const val IDLE_FADE_DELAY_MS = 2600L
+        private const val SESSION_FADE_DELAY_MS = 2000L
+        private const val CURSOR_GLIDE_MS = 380L
+        private const val SWIPE_GLIDE_MS = 400L
+        private const val CURSOR_TIMEOUT_MS = 1400L
         const val ACTION_PREVIEW = "com.ahian.agent.action.PREVIEW_OVERLAY"
         const val ACTION_STOP = "com.ahian.agent.action.STOP_OVERLAY"
 
@@ -442,18 +641,24 @@ class AhianOverlayService : Service() {
 
         /**
          * Returns the running overlay, or starts it when the permission is granted.
-         * The first call can return null while the service boots.
+         * On a background thread it waits up to 600 ms for the service to boot, so a
+         * command always gets a live overlay without the user tapping Preview first.
          */
         fun ensureRunning(context: Context): AhianOverlayService? {
             instance?.let { return it }
             if (!canDrawOverlays(context)) return null
-            return try {
+            try {
                 context.startService(Intent(context, AhianOverlayService::class.java))
-                instance
             } catch (t: Throwable) {
                 Log.w(TAG, "Could not start overlay service", t)
-                null
+                return null
             }
+            if (Looper.myLooper() == Looper.getMainLooper()) return instance
+            val deadline = SystemClock.uptimeMillis() + 700L
+            while (instance?.overlayView == null && SystemClock.uptimeMillis() < deadline) {
+                runCatching { Thread.sleep(20L) }
+            }
+            return instance
         }
 
         /** Starts the overlay and shows the ring, the caption and the cursor. */
