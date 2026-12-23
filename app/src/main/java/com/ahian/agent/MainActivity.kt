@@ -54,6 +54,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -100,8 +101,8 @@ import com.ahian.agent.ui.AhianColors
 import com.ahian.agent.ui.AhianOverlayService
 import com.ahian.agent.ui.AhianTheme
 import com.ahian.agent.ui.AhianViewModel
+import com.ahian.agent.ui.ModelUi
 import com.ahian.agent.ui.RiskRequest
-import com.ahian.agent.voice.OnDeviceModelCatalog
 
 class MainActivity : ComponentActivity() {
 
@@ -331,6 +332,10 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
     val notificationsOn = remember(refresh) { hasNotifications(context) }
     val batteryOn = remember(refresh) { hasBatteryExemption(context) }
     val overlayOn = remember(refresh) { AhianOverlayService.canDrawOverlays(context) }
+    val allGranted = accessibilityOn && microphoneOn && notificationsOn && batteryOn && overlayOn
+
+    var showPermissions by rememberSaveable { mutableStateOf(false) }
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -338,90 +343,62 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
             .padding(horizontal = 16.dp)
     ) {
         Spacer(Modifier.height(8.dp))
-        SectionTitle("Setup")
 
-        PermissionRow(
-            label = "Accessibility",
-            granted = accessibilityOn,
-            actionText = if (accessibilityOn) "Open" else "Enable",
-            onAction = {
-                runCatching {
-                    context.startActivity(
-                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }.onFailure { vm.logLine("ERROR", "Cannot open accessibility settings: ${it.message}") }
-            }
-        )
-        PermissionRow(
-            label = "Microphone",
-            granted = microphoneOn,
-            actionText = if (microphoneOn) "Granted" else "Grant",
-            onAction = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
-        )
-        PermissionRow(
-            label = "Notifications",
-            granted = notificationsOn,
-            actionText = if (notificationsOn) "Granted" else "Grant",
-            onAction = { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
-        )
-        PermissionRow(
-            label = "Battery",
-            granted = batteryOn,
-            actionText = "Exempt",
-            onAction = { requestBatteryExemption(context, vm) }
-        )
-        PermissionRow(
-            label = "Display over other apps",
-            granted = overlayOn,
-            actionText = if (overlayOn) "Allowed" else "Allow",
-            onAction = {
-                runCatching {
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}")
-                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
-                }.onFailure { vm.logLine("ERROR", "Cannot open overlay settings: ${it.message}") }
-            }
-        )
-
-        Spacer(Modifier.height(10.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        // Always-On Listening: one clean row with a quiet status dot.
+        Surface(
+            color = AhianColors.Surface,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, AhianColors.Border),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            OutlinedButton(
-                onClick = { vm.previewOverlay() },
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, AhianColors.Border),
-                modifier = Modifier.weight(1f)
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Preview overlay & cursor", fontSize = 13.sp, color = AhianColors.TextPrimary)
-            }
-            BreathingToggle(
-                checked = vm.isListening,
-                onChange = { enabled ->
-                    if (enabled && !microphoneOn) {
-                        vm.logLine("PERMISSION", "Grant Microphone before you start listening.")
-                        return@BreathingToggle
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Always-On Listening",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AhianColors.TextPrimary
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        StatusDot(active = vm.isListening)
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                vm.isListening && vm.isRunning -> "Listening · working"
+                                vm.isListening -> "Listening for \u201cHey Ahian\u201d"
+                                else -> "Off"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AhianColors.TextSecondary
+                        )
                     }
-                    vm.changeListening(enabled)
                 }
-            )
+                Switch(
+                    checked = vm.isListening,
+                    onCheckedChange = { enabled ->
+                        if (enabled && !microphoneOn) {
+                            vm.logLine("PERMISSION", "Grant Microphone before you start listening.")
+                            return@Switch
+                        }
+                        vm.changeListening(enabled)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AhianColors.Background,
+                        checkedTrackColor = AhianColors.Accent,
+                        uncheckedThumbColor = AhianColors.TextSecondary,
+                        uncheckedTrackColor = AhianColors.Input,
+                        uncheckedBorderColor = AhianColors.Border
+                    )
+                )
+            }
         }
-        Text(
-            OnDeviceModelCatalog.budgetSummary(),
-            style = MaterialTheme.typography.labelSmall,
-            color = AhianColors.TextSecondary,
-            modifier = Modifier.padding(top = 6.dp)
-        )
 
-        Spacer(Modifier.height(14.dp))
-        SectionTitle("Command")
+        Spacer(Modifier.height(12.dp))
 
+        // Minimal command bar.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -460,12 +437,6 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
                 border = BorderStroke(1.dp, AhianColors.Border),
                 modifier = Modifier.weight(1f)
             ) { Text("Stop", color = AhianColors.TextPrimary) }
-
-            if (vm.logs.isNotEmpty()) {
-                TextButton(onClick = { vm.clearLog() }) {
-                    Text("Clear", color = AhianColors.TextSecondary, fontSize = 13.sp)
-                }
-            }
         }
 
         AnimatedVisibility(visible = vm.isPushingToTalk) {
@@ -490,26 +461,155 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
         }
 
         Spacer(Modifier.height(14.dp))
-        HorizontalDivider(color = AhianColors.Border)
+
+        // Setup: granted rows disappear, so the tab stays clean.
+        if (allGranted && !showPermissions) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusDot(active = true)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Permissions ready",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AhianColors.TextSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { showPermissions = true }) {
+                    Text("Review", fontSize = 12.sp, color = AhianColors.TextSecondary)
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionTitle("Setup", modifier = Modifier.weight(1f))
+                if (allGranted) {
+                    TextButton(onClick = { showPermissions = false }) {
+                        Text("Hide", fontSize = 12.sp, color = AhianColors.TextSecondary)
+                    }
+                }
+            }
+            if (showPermissions || !accessibilityOn) {
+                PermissionRow(
+                    label = "Accessibility",
+                    granted = accessibilityOn,
+                    actionText = if (accessibilityOn) "Open" else "Enable",
+                    onAction = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.onFailure { vm.logLine("ERROR", "Cannot open accessibility settings: ${it.message}") }
+                    }
+                )
+            }
+            if (showPermissions || !microphoneOn) {
+                PermissionRow(
+                    label = "Microphone",
+                    granted = microphoneOn,
+                    actionText = if (microphoneOn) "Granted" else "Grant",
+                    onAction = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                )
+            }
+            if (showPermissions || !notificationsOn) {
+                PermissionRow(
+                    label = "Notifications",
+                    granted = notificationsOn,
+                    actionText = if (notificationsOn) "Granted" else "Grant",
+                    onAction = { notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                )
+            }
+            if (showPermissions || !batteryOn) {
+                PermissionRow(
+                    label = "Battery",
+                    granted = batteryOn,
+                    actionText = "Exempt",
+                    onAction = { requestBatteryExemption(context, vm) }
+                )
+            }
+            if (showPermissions || !overlayOn) {
+                PermissionRow(
+                    label = "Display over other apps",
+                    granted = overlayOn,
+                    actionText = if (overlayOn) "Allowed" else "Allow",
+                    onAction = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${context.packageName}")
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.onFailure { vm.logLine("ERROR", "Cannot open overlay settings: ${it.message}") }
+                    }
+                )
+            }
+        }
+
+        // Diagnostics: collapsed by default, exact voice state inside.
+        Spacer(Modifier.height(8.dp))
         Row(
-            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 8.dp)
+                .toggleable(value = showDiagnostics) { showDiagnostics = !showDiagnostics },
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            SectionTitle("Live log", modifier = Modifier.weight(1f))
             Text(
-                "${vm.logs.size} lines",
-                style = MaterialTheme.typography.labelSmall,
+                "Diagnostics",
+                style = MaterialTheme.typography.labelMedium,
+                color = AhianColors.TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                if (showDiagnostics) "\u2212" else "+",
+                fontSize = 15.sp,
                 color = AhianColors.TextSecondary
             )
         }
+        AnimatedVisibility(visible = showDiagnostics) {
+            Column(modifier = Modifier.animateContentSize()) {
+                vm.diagnostics().forEach { (name, value) ->
+                    Row(modifier = Modifier.padding(vertical = 1.dp)) {
+                        Text(
+                            name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AhianColors.TextSecondary,
+                            modifier = Modifier.width(126.dp)
+                        )
+                        Text(
+                            value,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AhianColors.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(onClick = { vm.previewOverlay() }) {
+                        Text("Preview overlay", fontSize = 12.sp, color = AhianColors.TextSecondary)
+                    }
+                    TextButton(onClick = { vm.clearLog() }) {
+                        Text("Clear log", fontSize = 12.sp, color = AhianColors.TextSecondary)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .animateContentSize(),
+                .weight(1f),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             items(vm.logs) { line ->
@@ -525,6 +625,19 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
         Spacer(Modifier.height(8.dp))
     }
 }
+
+@Composable
+private fun StatusDot(active: Boolean) {
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .background(
+                if (active) AhianColors.Accent else AhianColors.Border,
+                CircleShape
+            )
+    )
+}
+
 
 @Composable
 private fun HoldToTalkButton(vm: AhianViewModel) {
@@ -548,25 +661,6 @@ private fun HoldToTalkButton(vm: AhianViewModel) {
             fontSize = 13.sp,
             color = if (vm.isPushingToTalk) AhianColors.Background else AhianColors.TextPrimary,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)
-        )
-    }
-}
-
-@Composable
-private fun BreathingToggle(checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (checked) BreathingDot()
-        Spacer(Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = AhianColors.Background,
-                checkedTrackColor = AhianColors.Accent,
-                uncheckedThumbColor = AhianColors.TextSecondary,
-                uncheckedTrackColor = AhianColors.Input,
-                uncheckedBorderColor = AhianColors.Border
-            )
         )
     }
 }
@@ -826,12 +920,85 @@ private fun ByokTab(vm: AhianViewModel) {
         Spacer(Modifier.height(18.dp))
         HorizontalDivider(color = AhianColors.Border)
         Spacer(Modifier.height(10.dp))
+        SectionTitle("Offline voice models")
+        Text(
+            "Optional. Download once, then the wake word and the command run on the phone with no network and no Google speech beeps. Total about 70 MB.",
+            style = MaterialTheme.typography.bodySmall,
+            color = AhianColors.TextSecondary,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        vm.modelUi.forEach { model ->
+            ModelRow(
+                model = model,
+                onDownload = { vm.downloadModel(model.id) },
+                onDelete = { vm.deleteModel(model.id) }
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        Spacer(Modifier.height(10.dp))
+        HorizontalDivider(color = AhianColors.Border)
+        Spacer(Modifier.height(10.dp))
         Text(
             "Gemini uses its OpenAI-compatible endpoint: ${LlmProvider.GEMINI.baseUrl}",
             style = MaterialTheme.typography.labelSmall,
             color = AhianColors.TextSecondary
         )
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+// ---------------------------------------------------------------------- model manager
+
+@Composable
+private fun ModelRow(model: ModelUi, onDownload: () -> Unit, onDelete: () -> Unit) {
+    Surface(
+        color = AhianColors.Surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, AhianColors.Border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        model.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AhianColors.TextPrimary
+                    )
+                    Text(
+                        text = when {
+                            model.busy -> "Downloading ${(model.progress * 100).toInt()}%"
+                            model.installed -> "Installed · ${model.onDisk}"
+                            else -> "Not installed · about ${model.approxSizeMb} MB"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AhianColors.TextSecondary
+                    )
+                }
+                if (model.installed) {
+                    TextButton(onClick = onDelete) {
+                        Text("Delete", fontSize = 12.sp, color = AhianColors.TextSecondary)
+                    }
+                } else if (!model.busy) {
+                    TextButton(onClick = onDownload) {
+                        Text("Download", fontSize = 12.sp, color = AhianColors.TextPrimary)
+                    }
+                }
+            }
+            if (model.busy) {
+                Spacer(Modifier.height(6.dp))
+                LinearProgressIndicator(
+                    progress = { model.progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = AhianColors.Accent,
+                    trackColor = AhianColors.Input
+                )
+            }
+        }
     }
 }
 

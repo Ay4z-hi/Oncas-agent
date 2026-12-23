@@ -5,6 +5,8 @@ import android.util.Log
 import com.ahian.agent.data.VaultConfig
 import com.ahian.agent.llm.AgentEvent
 import com.ahian.agent.llm.AhianAgent
+import com.ahian.agent.tools.InstalledAppsCache
+import com.ahian.agent.tools.OfflineCommandRouter
 import com.ahian.agent.ui.AhianOverlayService
 import com.ahian.agent.voice.AhianSpeaker
 import kotlinx.coroutines.CancellationException
@@ -16,9 +18,9 @@ import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * One command runner for the whole app. The Run button, push-to-talk and the
- * "Hey Ahian" service all call [runCommand], so typed and spoken commands take the
- * exact same path: overlay session, short ack, cloud agent loop and tool calls.
+ * One command runner for the whole app. The Run button, push-to-talk and the wake
+ * service all call [runCommand], so typed and spoken commands take the exact same path:
+ * local fast path, overlay session, short ack, cloud agent loop and tool calls.
  */
 object AgentController {
 
@@ -57,6 +59,7 @@ object AgentController {
         appContext = context.applicationContext
         this.agent = agent
         this.speaker = speaker
+        InstalledAppsCache.start(context.applicationContext)
     }
 
     fun addListener(listener: Listener) {
@@ -73,8 +76,9 @@ object AgentController {
     }
 
     /**
-     * Runs one command. Returns false when a command is already running, the config
-     * is incomplete, or the runner is not configured yet.
+     * Runs one command. Returns false when a command is already running or the runner is
+     * not configured yet. Simple commands are answered locally, so they work without a
+     * key and without internet. Everything else goes to the cloud agent.
      */
     fun runCommand(command: String, config: VaultConfig, spoken: Boolean): Boolean {
         val trimmed = command.trim()
@@ -89,24 +93,39 @@ object AgentController {
             log("ERROR", "The agent is not ready yet. Open the Ahian app once.")
             return false
         }
-        if (!config.isConfigured) {
-            val message = "Add a provider, API key, base URL and model on the BYOK tab first."
-            log("AHAIN", message)
-            if (spoken) speaker?.speak(message)
-            return false
-        }
 
         isRunning = true
         notifyRunning(true)
         log("YOU", trimmed)
-        if (spoken) speaker?.speakAck()
 
-        // Overlay session: ring, caption, cursor at the screen center.
+        // Overlay session: ring, caption and a cursor that fades in at the center.
         val overlay = AhianOverlayService.ensureRunning(context)
         overlay?.beginSession()
+        overlay?.setStatus(AhianOverlayService.Status.THINKING)
 
         job = scope.launch {
             try {
+                // 1. Instant local fast path: no network, no API cost.
+                val local = OfflineCommandRouter.route(context, trimmed)
+                if (local != null) {
+                    log("LOCAL", local.detail)
+                    overlay?.showCaption(local.reply)
+                    overlay?.setStatus(AhianOverlayService.Status.SPEAKING)
+                    speaker?.speak(local.reply)
+                    notifyFinal(local.reply)
+                    return@launch
+                }
+
+                // 2. Everything else needs the cloud model.
+                if (!config.isConfigured) {
+                    val message = "Add a provider, API key, base URL and model on the BYOK tab first."
+                    log("AHAIN", message)
+                    overlay?.showCaption(message)
+                    if (spoken) speaker?.speak(message)
+                    return@launch
+                }
+                if (spoken) speaker?.speakAck()
+
                 runner.runCommand(config, trimmed).collect { event ->
                     when (event) {
                         is AgentEvent.Log -> log("AHAIN", event.text)
@@ -144,7 +163,7 @@ object AgentController {
         isRunning = false
         val overlay = appContext?.let { AhianOverlayService.instance }
         overlay?.setStatus(AhianOverlayService.Status.IDLE)
-        overlay?.hideCursor()
+        overlay?.endSession()
         notifyRunning(false)
     }
 

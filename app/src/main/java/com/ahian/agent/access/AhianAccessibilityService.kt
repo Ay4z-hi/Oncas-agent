@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.ahian.agent.tools.InstalledAppsCache
 import com.ahian.agent.ui.AhianOverlayService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -106,6 +107,8 @@ class AhianAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // Fill the shared app cache once, then keep it fresh on install/uninstall.
+        InstalledAppsCache.start(this)
         Log.i(TAG, "Accessibility service connected")
     }
 
@@ -121,8 +124,10 @@ class AhianAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------- screen reading
 
     /**
-     * Reads the active window into compact JSON:
-     * { "package": "...", "nodes": [ {text, desc, clickable, editable, cx, cy}, ... ] }
+     * Reads the active window into compact JSON with short keys:
+     * { "package": "...", "nodes": [ {t: text, d: desc, c: clickable, e: editable, x, y}, ... ] }
+     * Empty and non-interactive decorative nodes are dropped, so each cloud turn sends
+     * far fewer tokens.
      */
     fun readScreenTree(maxNodes: Int = 80): JSONObject {
         val root = rootInActiveWindow
@@ -151,16 +156,18 @@ class AhianAccessibilityService : AccessibilityService() {
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val clickable = node.isClickable
         val editable = node.isEditable
-        val interesting = text.isNotEmpty() || desc.isNotEmpty() || editable || clickable
+        // Only text, description or an interactive node is worth a token.
+        val interesting = (text.isNotEmpty() || desc.isNotEmpty() || clickable || editable) &&
+            rect.width() > 0 && rect.height() > 0
 
-        if (interesting && rect.width() > 0 && rect.height() > 0) {
+        if (interesting) {
             val entry = JSONObject()
-            entry.put("text", text.take(120))
-            entry.put("desc", desc.take(120))
-            entry.put("clickable", clickable)
-            entry.put("editable", editable)
-            entry.put("cx", rect.centerX())
-            entry.put("cy", rect.centerY())
+            if (text.isNotEmpty()) entry.put("t", text.take(100))
+            if (desc.isNotEmpty()) entry.put("d", desc.take(100))
+            if (clickable) entry.put("c", true)
+            if (editable) entry.put("e", true)
+            entry.put("x", rect.centerX())
+            entry.put("y", rect.centerY())
             out.add(entry)
         }
 
@@ -270,22 +277,17 @@ class AhianAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Display names of every launchable app, in the launcher order. */
+    /** Display names of every launchable app, from the shared cache. */
     fun launchableApps(): List<String> {
+        val cached = InstalledAppsCache.names()
+        if (cached.isNotEmpty()) return cached
         val pm = packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        @Suppress("DEPRECATION")
-        val list = pm.queryIntentActivities(intent, 0)
-        return list.map { it.loadLabel(pm).toString().trim() }
+        return InstalledAppsCache.launchables(this).map { it.loadLabel(pm).toString().trim() }
             .filter { it.isNotEmpty() }
             .distinct()
     }
 
-    private fun launchables(): List<ResolveInfo> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        @Suppress("DEPRECATION")
-        return packageManager.queryIntentActivities(intent, 0)
-    }
+    private fun launchables(): List<ResolveInfo> = InstalledAppsCache.launchables(this)
 
     /**
      * Opens an app by loose name. Handles "open gem and i", "geminai" and "son ara"
@@ -346,6 +348,15 @@ class AhianAccessibilityService : AccessibilityService() {
         sleepQuietly(NAV_GLIDE_WAIT_MS)
         val ok = performGlobalAction(GLOBAL_ACTION_BACK)
         return if (ok) "pressed back" else "error: back action failed"
+    }
+
+    fun recents(): String {
+        val metrics = resources.displayMetrics
+        val density = metrics.density
+        glideTo(metrics.widthPixels / 2f, metrics.heightPixels - 48f * density, ripple = true)
+        sleepQuietly(NAV_GLIDE_WAIT_MS)
+        val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
+        return if (ok) "opened recents" else "error: recents action failed"
     }
 
     // ---------------------------------------------------------------- cursor

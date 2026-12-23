@@ -38,6 +38,8 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
                 put("model", clean.model)
                 put("messages", messages)
                 put("temperature", 0.2)
+                // Short tool-calling JSON and one or two spoken sentences only.
+                put("max_tokens", MAX_TOKENS)
                 if (tools != null && tools.length() > 0) {
                     put("tools", tools)
                     put("tool_choice", "auto")
@@ -165,6 +167,7 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private const val GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+        const val MAX_TOKENS = 256
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

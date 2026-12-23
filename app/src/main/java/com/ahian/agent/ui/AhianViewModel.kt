@@ -20,8 +20,12 @@ import com.ahian.agent.tools.McpToolRegistry
 import com.ahian.agent.tools.SafetyInterceptor
 import com.ahian.agent.voice.AhianSpeaker
 import com.ahian.agent.voice.AhianWakeService
+import com.ahian.agent.voice.ModelStore
+import com.ahian.agent.voice.OfflineModels
 import com.ahian.agent.voice.PushToTalk
+import com.ahian.agent.voice.SherpaBridge
 import com.ahian.agent.voice.SystemSpeechEngine
+import com.ahian.agent.voice.VoiceDiagnostics
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -30,6 +34,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.resume
+
+/** One row in the model manager. */
+data class ModelUi(
+    val id: String,
+    val label: String,
+    val approxSizeMb: Int,
+    val installed: Boolean,
+    val onDisk: String,
+    val progress: Float,
+    val busy: Boolean
+)
 
 /** A high-risk tool call waiting for the user's yes/no. */
 data class RiskRequest(
@@ -49,6 +64,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     private val agent = AhianAgent(llm, registry, memoryDb) { registry.installedAppSummary() }
     private val speaker = AhianSpeaker(app)
     private val pushToTalk = PushToTalk(app)
+    private val modelStore = ModelStore(app)
 
     val logs = mutableStateListOf<String>()
     val facts = mutableStateListOf<MemoryFact>()
@@ -64,6 +80,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     var showModelSheet by mutableStateOf(false)
     var isPushingToTalk by mutableStateOf(false)
     var liveTranscript by mutableStateOf("")
+    var modelUi by mutableStateOf<List<ModelUi>>(emptyList())
 
     var providerLabel by mutableStateOf(LlmProvider.OPENAI.label)
     var apiKey by mutableStateOf("")
@@ -78,6 +95,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     init {
         loadConfig()
         refreshFacts()
+        refreshModels()
         installSafetyGate()
         // One runner for the Run button, push-to-talk and the wake service.
         AgentController.configure(app, agent, speaker)
@@ -206,6 +224,70 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         configStatus = "Model set to $model. Tap Save to keep it."
     }
 
+    // ------------------------------------------------------------------ offline models
+
+    fun refreshModels() {
+        modelUi = OfflineModels.all.map { spec ->
+            val existing = modelUi.firstOrNull { it.id == spec.id }
+            ModelUi(
+                id = spec.id,
+                label = spec.label,
+                approxSizeMb = spec.approxSizeMb,
+                installed = modelStore.isInstalled(spec),
+                onDisk = modelStore.sizeLabel(spec),
+                progress = if (modelStore.isInstalled(spec)) 1f else 0f,
+                busy = existing?.busy == true
+            )
+        }
+    }
+
+    fun downloadModel(id: String) {
+        val spec = OfflineModels.all.firstOrNull { it.id == id } ?: return
+        if (modelUi.firstOrNull { it.id == id }?.busy == true) return
+        modelUi = modelUi.map { if (it.id == id) it.copy(busy = true, progress = 0f) else it }
+        logLine("MODEL", "Downloading ${spec.shortName} (~${spec.approxSizeMb} MB)...")
+        viewModelScope.launch {
+            val result = modelStore.download(spec) { progress ->
+                modelUi = modelUi.map { if (it.id == id) it.copy(progress = progress) else it }
+            }
+            result.fold(
+                onSuccess = { dir ->
+                    logLine("MODEL", "${spec.shortName} ready in ${dir.name}.")
+                    configStatus = "${spec.shortName} model installed."
+                },
+                onFailure = { t ->
+                    logLine("MODEL", "${spec.shortName} download failed: ${t.message}")
+                    configStatus = "${spec.shortName} download failed: ${t.message}"
+                }
+            )
+            modelUi = modelUi.map { if (it.id == id) it.copy(busy = false) else it }
+            refreshModels()
+        }
+    }
+
+    fun deleteModel(id: String) {
+        val spec = OfflineModels.all.firstOrNull { it.id == id } ?: return
+        modelStore.delete(spec)
+        logLine("MODEL", "${spec.shortName} model deleted.")
+        refreshModels()
+    }
+
+    /** Exact voice state, shown in the collapsed Diagnostics section. */
+    fun diagnostics(): List<Pair<String, String>> {
+        val offlineReady = modelStore.isInstalled(OfflineModels.keywordSpotting) &&
+            modelStore.isInstalled(OfflineModels.speechToText)
+        return listOf(
+            "Listening" to if (AhianWakeService.isRunning) "on" else "off",
+            "Wake engine" to VoiceDiagnostics.engineName,
+            "Engine state" to VoiceDiagnostics.state,
+            "Last voice error" to VoiceDiagnostics.lastError,
+            "Wake word model" to modelStore.sizeLabel(OfflineModels.keywordSpotting),
+            "Speech-to-text model" to modelStore.sizeLabel(OfflineModels.speechToText),
+            "Offline path" to if (offlineReady && SherpaBridge.isAvailable) "ready" else "not active",
+            "Command runner" to if (AgentController.isRunning) "running" else "idle"
+        )
+    }
+
     // ------------------------------------------------------------------ memory
 
     fun refreshFacts() {
@@ -276,10 +358,8 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         try {
             if (enabled) {
                 AhianWakeService.start(getApplication())
-                AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.LISTENING)
             } else {
                 AhianWakeService.stop(getApplication())
-                AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
             }
         } catch (t: Throwable) {
             Log.e("AhianViewModel", "Wake service toggle failed", t)
@@ -294,8 +374,9 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         isPushingToTalk = true
         liveTranscript = ""
         logLine("VOICE", "Listening. Speak your command.")
+        // The command is triggered, so the ring and the cursor fade in now.
         AhianOverlayService.ensureRunning(getApplication())
-            ?.setStatus(AhianOverlayService.Status.LISTENING)
+            ?.beginSession()
         pushToTalk.start(
             onResult = { text ->
                 isPushingToTalk = false
@@ -305,7 +386,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
                 logLine("VOICE", "Heard: $text")
                 if (spokenCommand.length < 2) {
                     logLine("VOICE", "No command in that transcript.")
-                    AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
+                    AhianOverlayService.instance?.endSession()
                 } else {
                     runCommand(spokenCommand, spoken = true)
                 }
@@ -313,8 +394,9 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
             onError = { message ->
                 isPushingToTalk = false
                 liveTranscript = ""
+                VoiceDiagnostics.error(message)
                 logLine("VOICE", message)
-                AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
+                AhianOverlayService.instance?.endSession()
             },
             onPartial = { partial ->
                 liveTranscript = partial
@@ -334,7 +416,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         isPushingToTalk = false
         liveTranscript = ""
         pushToTalk.cancel()
-        AhianOverlayService.instance?.setStatus(AhianOverlayService.Status.IDLE)
+        AhianOverlayService.instance?.endSession()
     }
 
     // ------------------------------------------------------------------ overlay

@@ -7,7 +7,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -21,6 +20,7 @@ import com.ahian.agent.data.AhianMemoryDb
 import com.ahian.agent.data.ApiKeyVault
 import com.ahian.agent.llm.AhianAgent
 import com.ahian.agent.llm.LlmClient
+import com.ahian.agent.tools.InstalledAppsCache
 import com.ahian.agent.tools.McpToolRegistry
 import com.ahian.agent.ui.AhianOverlayService
 import kotlinx.coroutines.CoroutineScope
@@ -35,10 +35,12 @@ import kotlinx.coroutines.launch
  * Always-on "Hey Ahian" listener. Runs as a microphone foreground service with a
  * persistent notification.
  *
+ * Engine choice: the offline Sherpa-ONNX engine (keyword spotting plus offline STT) is
+ * used when its two models are downloaded. Otherwise Android's `SpeechRecognizer` runs,
+ * so voice works before any model is downloaded.
+ *
  * A heard command is not echoed back. It goes straight into [AgentController], the same
- * runner the typed Run button uses, so Ahian really acts on it. A short spoken
- * acknowledgment plays at once while the cloud call starts, and the final answer is
- * spoken when the work is done.
+ * runner the typed Run button uses.
  */
 class AhianWakeService : Service(), AgentController.Listener {
 
@@ -48,15 +50,16 @@ class AhianWakeService : Service(), AgentController.Listener {
     private lateinit var memory: AhianMemoryDb
     private lateinit var registry: McpToolRegistry
     private lateinit var agent: AhianAgent
+    private lateinit var models: ModelStore
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var listenJob: Job? = null
     private var restartJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
         speaker = AhianSpeaker(this)
+        models = ModelStore(this)
         engine = SystemSpeechEngine(this)
         vault = ApiKeyVault(this)
         memory = AhianMemoryDb(this)
@@ -64,10 +67,12 @@ class AhianWakeService : Service(), AgentController.Listener {
         registry = McpToolRegistry(this, memory, client)
         agent = AhianAgent(LlmClient(client), registry, memory) { registry.installedAppSummary() }
 
+        InstalledAppsCache.start(this)
+
         // Both the UI and this service use the same command runner.
         AgentController.configure(this, agent, speaker)
         AgentController.addListener(this)
-        Log.i(TAG, "Wake service created with ${engine.name}")
+        Log.i(TAG, "Wake service created")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -78,7 +83,6 @@ class AhianWakeService : Service(), AgentController.Listener {
 
         startInForeground()
         isRunning = true
-        AhianOverlayService.ensureRunning(this)
 
         startListening()
 
@@ -91,6 +95,21 @@ class AhianWakeService : Service(), AgentController.Listener {
         restartJob?.cancel()
         restartJob = null
         releaseMicLock()
+
+        // Offline engine when both models are on the phone, Android speech otherwise.
+        val offlineReady = models.isInstalled(OfflineModels.keywordSpotting) &&
+            models.isInstalled(OfflineModels.speechToText) &&
+            SherpaBridge.isAvailable
+        if (offlineReady) {
+            engine = SherpaOnnxEngine(this, models)
+        } else if (engine !is SystemSpeechEngine) {
+            engine = SystemSpeechEngine(this)
+        }
+
+        VoiceDiagnostics.record(
+            engine.name,
+            if (offlineReady) "listening offline" else "listening (fallback: models not ready)"
+        )
         engine.start(
             onWake = { command ->
                 Log.i(TAG, "Wake phrase detected, command=\"$command\"")
@@ -101,7 +120,14 @@ class AhianWakeService : Service(), AgentController.Listener {
             },
             onError = { message ->
                 Log.w(TAG, message)
+                VoiceDiagnostics.error(message)
                 updateNotification(message.take(80))
+                // A missing offline model or native library must not kill voice.
+                if (engine !is SystemSpeechEngine && message.contains("model", ignoreCase = true)) {
+                    engine = SystemSpeechEngine(this)
+                    VoiceDiagnostics.record(engine.name, "fallback after: $message")
+                    scheduleRestart(400L)
+                }
             }
         )
         updateNotification(getString(R.string.notification_listening))
@@ -111,8 +137,6 @@ class AhianWakeService : Service(), AgentController.Listener {
     private fun releaseMicLock() {
         runCatching { engine.stop() }
         runCatching { speaker.stop() }
-        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        runCatching { audio?.abandonAudioFocus(null) }
     }
 
     /** Stops the mic, acknowledges, then runs the shared agent loop on the heard command. */
@@ -127,8 +151,8 @@ class AhianWakeService : Service(), AgentController.Listener {
         }
 
         releaseMicLock()
+        VoiceDiagnostics.record(engine.name, "command: ${command.take(60)}")
         AgentController.log("VOICE", "Heard: $command")
-        AhianOverlayService.ensureRunning(this)?.setStatus(AhianOverlayService.Status.THINKING)
         updateNotification("Working on: ${command.take(60)}")
 
         val started = AgentController.runCommand(command, vault.load(), spoken = true)
@@ -138,11 +162,18 @@ class AhianWakeService : Service(), AgentController.Listener {
         }
     }
 
-    private fun scheduleRestart() {
+    /** Restarts after Ahian finished speaking, plus a 400 ms cooldown. */
+    private fun scheduleRestart(delayMs: Long = RESTART_LISTEN_DELAY_MS) {
         restartJob?.cancel()
         restartJob = scope.launch {
-            // Wait a moment so Ahian does not hear its own reply.
-            delay(RESTART_LISTEN_DELAY_MS)
+            delay(delayMs)
+            // Mute listening while Ahian's own TTS speaks, so it never hears itself.
+            var guard = 0
+            while (SpeechBus.speaking && guard < 100) {
+                delay(150L)
+                guard++
+            }
+            delay(TTS_COOLDOWN_MS)
             if (isRunning && !AgentController.isRunning) startListening()
         }
     }
@@ -150,7 +181,7 @@ class AhianWakeService : Service(), AgentController.Listener {
     // ------------------------------------------------------------------ runner events
 
     override fun onLog(tag: String, text: String) {
-        if (tag == "AHAIN" || tag == "TOOL") updateNotification(text.take(60))
+        if (tag == "AHAIN" || tag == "TOOL" || tag == "LOCAL") updateNotification(text.take(60))
     }
 
     override fun onRunning(running: Boolean) {
@@ -230,11 +261,12 @@ class AhianWakeService : Service(), AgentController.Listener {
             Log.w(TAG, "Engine stop failed", t)
         }
         AgentController.removeListener(this)
-        listenJob?.cancel()
         restartJob?.cancel()
         scope.cancel()
         speaker.shutdown()
+        isListening = false
         isRunning = false
+        VoiceDiagnostics.state = "stopped"
         super.onDestroy()
     }
 
@@ -243,6 +275,7 @@ class AhianWakeService : Service(), AgentController.Listener {
     companion object {
         private const val TAG = "AhianWake"
         private const val RESTART_LISTEN_DELAY_MS = 600L
+        private const val TTS_COOLDOWN_MS = 400L
         const val CHANNEL_ID = "ahian_listening"
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.ahian.agent.action.START_LISTENING"
@@ -251,6 +284,11 @@ class AhianWakeService : Service(), AgentController.Listener {
 
         @Volatile
         var isRunning: Boolean = false
+            private set
+
+        /** True while the microphone loop is running, as opposed to a busy command. */
+        @Volatile
+        var isListening: Boolean = false
             private set
 
         fun start(context: Context) {
@@ -265,6 +303,17 @@ class AhianWakeService : Service(), AgentController.Listener {
             } catch (t: Throwable) {
                 Log.w(TAG, "Stop failed, stopping service directly", t)
                 context.stopService(Intent(context, AhianWakeService::class.java))
+            }
+        }
+
+        /** Quick Settings tile and the UI both flip this. */
+        fun toggle(context: Context): Boolean {
+            return if (isRunning) {
+                stop(context)
+                false
+            } else {
+                start(context)
+                true
             }
         }
     }

@@ -20,6 +20,9 @@ with a virtual mouse pointer while it works.
 | Tool registry, MCP client, safety gate | `app/src/main/java/com/ahian/agent/tools/McpToolRegistry.kt` |
 | Cloud agent loop, model list | `app/src/main/java/com/ahian/agent/llm/LlmClient.kt` |
 | Voice, wake word, push-to-talk, TTS | `app/src/main/java/com/ahian/agent/voice/` |
+| Offline models, model store, Sherpa-ONNX engine | `app/src/main/java/com/ahian/agent/voice/ModelStore.kt`, `SherpaOnnxEngine.kt` |
+| Instant local command router | `app/src/main/java/com/ahian/agent/tools/OfflineCommandRouter.kt` |
+| Quick Settings tile | `app/src/main/java/com/ahian/agent/service/AhianTileService.kt` |
 | Notch ring, caption, virtual cursor | `app/src/main/java/com/ahian/agent/ui/AhianOverlayService.kt` |
 | 3-tab UI | `app/src/main/java/com/ahian/agent/MainActivity.kt` |
 
@@ -78,12 +81,44 @@ The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 GitHub Actions builds it on every push to `main`, on pull requests and on `v*` tags,
 and uploads it as an artifact. A `v*` tag also attaches the APK to a GitHub Release.
 
+## Phase 3 features
+
+- **Offline voice models (optional).** Open the **BYOK** tab, section **Offline voice
+  models**. Two rows: the wake word model (Sherpa-ONNX keyword spotting, about 15 MB)
+  and the offline speech-to-text model (streaming Zipformer, about 55 MB). Each row has
+  one-tap **Download** with a real progress bar and size indicator, and **Delete**.
+  Models go to app-private storage and are never bundled in the APK. Total about 70 MB,
+  under the 90 MB budget.
+- **Offline listening.** When both models are on the phone, `SherpaOnnxEngine` records
+  16 kHz PCM with `AudioRecord`, feeds the keyword spotter and only wakes on "ahian" or
+  the phonetic aliases "hey ahian", "ahiyan", "aayan", "ayon". After the wake word it
+  records the command, stops at about 800 ms of silence, transcribes on the phone and
+  sends the words straight into the same `AgentController.runCommand` the typed command
+  uses. Nothing is displayed or repeated back. Listening is muted while Ahian speaks,
+  plus a 400 ms cooldown.
+- **Instant local commands.** `OfflineCommandRouter` answers simple commands in a few
+  milliseconds with no network and no API cost: `open <app>` (fuzzy, so "gem and i"
+  opens Gemini), `go home`, `go back`, `recents`, `scroll up/down`, `volume up/down`,
+  `mute`, `flashlight on/off`. Multi-step commands still go to the cloud model.
+- **Smaller screen payload.** `read_screen_tree` sends short keys (`t`, `d`, `c`, `e`,
+  `x`, `y`) and drops empty decorative nodes. The provider call uses `temperature 0.2`
+  and `max_tokens 256`. The installed app list is cached in memory and refreshed on
+  install or uninstall.
+- **Cursor.** A 21dp flat arrow (`#F4F4F5`, `#0B0B0C` 1.25dp outline) with a 9.5sp
+  lowercase "ahian" label above the tip. It moves on a slightly curved path with a
+  small hand-like wobble and a spring settle in 240-320 ms, then taps. The cursor and
+  the ring stay hidden while idle and only fade in for a command.
+- **Quick Settings tile.** Add the **Ahian** tile to the shade. One tap turns listening
+  on or off over any app.
+
 ## On-device AI budget
 
 Default speech uses Android's built-in `SpeechRecognizer` and `TextToSpeech`, so it
-adds no APK size. `OnDeviceModelCatalog` holds the optional download slot:
-a Sherpa-ONNX / openWakeWord keyword model (~2-5 MB) and a quantized offline STT
-model (~40-75 MB). Total budget is under 90 MB and is not bundled in the base APK.
+adds no APK size. The optional offline models are downloaded on demand (about 15 MB
+keyword spotting + about 55 MB streaming STT). The Sherpa-ONNX engine has a clean
+binding point in `SherpaBridge`: add the Sherpa-ONNX Android library and set
+`SherpaBridge.spotterFactory` and `transcriberFactory`. Without it the wake service
+stays on Android's `SpeechRecognizer`.
 
 ## Safety
 

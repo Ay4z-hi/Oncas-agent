@@ -27,10 +27,13 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
+import kotlin.math.sin
+import kotlin.random.Random
 
 /**
  * Untouchable overlay: a thin ring around the front camera, a 50% opacity caption of what
@@ -47,11 +50,16 @@ class AhianOverlayService : Service() {
     private var overlayView: AhianOverlayView? = null
     private val handler = Handler(Looper.getMainLooper())
 
+    /** True only between beginSession() and the end of a command. */
+    @Volatile
+    private var sessionActive = false
+
     private val idleFade = Runnable {
         overlayView?.fadeRingOut()
         overlayView?.fadeCaptionOut()
     }
     private val sessionFade = Runnable {
+        sessionActive = false
         overlayView?.fadeCursorOut()
         overlayView?.fadeRingOut()
         overlayView?.fadeCaptionOut()
@@ -128,13 +136,14 @@ class AhianOverlayService : Service() {
             val view = overlayView ?: return@post
             handler.removeCallbacks(idleFade)
             handler.removeCallbacks(sessionFade)
+            sessionActive = true
             view.breathe(1100L)
             view.fadeRingIn()
             view.showCursorAtCenter()
         }
     }
 
-    /** Ends a command session: the cursor and the ring fade out 2 seconds later. */
+    /** Ends a command session: the cursor and the ring fade out about 1.5 s later. */
     fun endSession() {
         handler.post {
             handler.removeCallbacks(idleFade)
@@ -149,19 +158,23 @@ class AhianOverlayService : Service() {
             when (status) {
                 Status.IDLE -> {
                     handler.removeCallbacks(idleFade)
-                    handler.postDelayed(idleFade, IDLE_FADE_DELAY_MS)
+                    if (sessionActive) handler.postDelayed(idleFade, IDLE_FADE_DELAY_MS)
                 }
+                // The ring and the cursor only exist during a command session.
                 Status.LISTENING -> {
+                    if (!sessionActive) return@post
                     handler.removeCallbacks(idleFade)
                     view.breathe(1700L)
                     view.fadeRingIn()
                 }
                 Status.THINKING -> {
+                    if (!sessionActive) return@post
                     handler.removeCallbacks(idleFade)
                     view.breathe(950L)
                     view.fadeRingIn()
                 }
                 Status.SPEAKING -> {
+                    if (!sessionActive) return@post
                     handler.removeCallbacks(idleFade)
                     view.breathe(1300L)
                     view.fadeRingIn()
@@ -262,6 +275,7 @@ class AhianOverlayService : Service() {
         view.moveCursor(width * 0.5f, height * 0.62f, showRipple = true)
         handler.postDelayed({ view.fadeCursorOut() }, 3000L)
         handler.postDelayed(idleFade, 4000L)
+        handler.postDelayed({ sessionActive = false }, 4200L)
     }
 
     // ------------------------------------------------------------------ view
@@ -289,9 +303,16 @@ class AhianOverlayService : Service() {
         }
         private val pointerOutline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.5f * density
+            strokeWidth = 1.25f * density
             strokeJoin = Paint.Join.ROUND
             color = OUTLINE_COLOR
+        }
+        /** Tiny flat lowercase label right above the pointer tip. */
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = CURSOR_COLOR
+            textSize = 9.5f * scaledDensity
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            alpha = (0.72f * 255).toInt()
         }
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -299,15 +320,15 @@ class AhianOverlayService : Service() {
             color = CURSOR_COLOR
         }
 
-        /** Flat pointer arrow, tip at (0,0), about 26dp tall. */
+        /** Flat pointer arrow, tip at (0,0), about 21dp tall. */
         private val pointerPath = Path().apply {
             moveTo(0f, 0f)
-            lineTo(0f, 25f * density)
-            lineTo(6f * density, 19f * density)
-            lineTo(9.5f * density, 26f * density)
-            lineTo(13.5f * density, 24.2f * density)
-            lineTo(10f * density, 17.4f * density)
-            lineTo(18f * density, 17f * density)
+            lineTo(0f, 20f * density)
+            lineTo(4.9f * density, 15.4f * density)
+            lineTo(7.8f * density, 21f * density)
+            lineTo(10.9f * density, 19.5f * density)
+            lineTo(8.2f * density, 14f * density)
+            lineTo(14f * density, 13.6f * density)
             close()
         }
 
@@ -451,8 +472,9 @@ class AhianOverlayService : Service() {
         }
 
         /**
-         * Glides the pointer from its current point to the target, then plays the tap
-         * ripple. [onArrive] runs on the main thread when the pointer reached the target.
+         * Moves the pointer to the target with a human hand: a slightly curved quadratic
+         * Bézier path, a small damped wobble and a soft spring settle on arrival. The tap
+         * ripple plays when the pointer lands.
          */
         fun moveCursor(
             targetX: Float,
@@ -462,20 +484,45 @@ class AhianOverlayService : Service() {
             onArrive: (() -> Unit)? = null
         ) {
             moveAnimator?.cancel()
-            if (cursorAlpha <= 0.01f) {
-                // The pointer is hidden: fade it in where it already is (usually center).
-                if (cursorX == 0f && cursorY == 0f) showCursorAtCenter()
-            }
+            if (cursorAlpha <= 0.01f && cursorX == 0f && cursorY == 0f) showCursorAtCenter()
             val startX = cursorX
             val startY = cursorY
+            val dx = targetX - startX
+            val dy = targetY - startY
+            val distance = hypot(dx, dy)
+
+            // A natural arc perpendicular to the travel vector, randomized each move.
+            val arc = (distance * 0.12f).coerceIn(6f * density, 54f * density) *
+                (if (Random.nextBoolean()) 1f else -1f) *
+                (0.55f + Random.nextFloat() * 0.45f)
+            val perpX = if (distance > 1f) -dy / distance else 0f
+            val perpY = if (distance > 1f) dx / distance else 0f
+            val controlX = (startX + targetX) / 2f + perpX * arc
+            val controlY = (startY + targetY) / 2f + perpY * arc
+            val wobbleAmp = 2.4f * density * (0.6f + Random.nextFloat() * 0.6f)
+            val wobbleCycles = 1.6f + Random.nextFloat() * 0.9f
+
+            // Snappy travel: 240 to 320 ms, depending on the distance.
+            val travel = (durationMs + (distance / 40f).toLong()).coerceIn(240L, 320L)
             moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = durationMs.coerceIn(80L, 1200L)
-                interpolator = DecelerateInterpolator()
+                duration = travel
+                interpolator = OvershootInterpolator(0.9f)
                 addUpdateListener {
-                    val f = it.animatedValue as Float
-                    cursorX = startX + (targetX - startX) * f
-                    cursorY = startY + (targetY - startY) * f
-                    cursorAlpha = maxOf(cursorAlpha, minOf(1f, f * 3f))
+                    val t = it.animatedValue as Float
+                    val u = 1f - t
+                    // Quadratic Bézier point.
+                    var x = u * u * startX + 2f * u * t * controlX + t * t * targetX
+                    var y = u * u * startY + 2f * u * t * controlY + t * t * targetY
+                    // Hand-like micro-wobble that dies out on arrival.
+                    val damp = (1f - t).coerceIn(0f, 1f)
+                    val wobble = sin(t * wobbleCycles * Math.PI.toFloat() * 2f) * wobbleAmp * damp
+                    if (distance > 1f) {
+                        x += perpX * wobble
+                        y += perpY * wobble
+                    }
+                    cursorX = x
+                    cursorY = y
+                    cursorAlpha = maxOf(cursorAlpha, minOf(1f, t * 3f))
                     invalidate()
                 }
                 addListener(object : AnimatorListenerAdapter() {
@@ -611,6 +658,10 @@ class AhianOverlayService : Service() {
             canvas.drawPath(pointerPath, pointerFill)
             canvas.drawPath(pointerPath, pointerOutline)
             canvas.restore()
+
+            // Very small "ahian" label floating right above the pointer tip.
+            labelPaint.alpha = (alpha * 0.72f).toInt().coerceIn(0, 255)
+            canvas.drawText("ahian", cursorX - 1.5f * density, cursorY - 4f * density, labelPaint)
         }
 
         companion object {
@@ -625,8 +676,8 @@ class AhianOverlayService : Service() {
     companion object {
         private const val TAG = "AhianOverlay"
         private const val IDLE_FADE_DELAY_MS = 2600L
-        private const val SESSION_FADE_DELAY_MS = 2000L
-        private const val CURSOR_GLIDE_MS = 380L
+        private const val SESSION_FADE_DELAY_MS = 1500L
+        private const val CURSOR_GLIDE_MS = 300L
         private const val SWIPE_GLIDE_MS = 400L
         private const val CURSOR_TIMEOUT_MS = 1400L
         const val ACTION_PREVIEW = "com.ahian.agent.action.PREVIEW_OVERLAY"

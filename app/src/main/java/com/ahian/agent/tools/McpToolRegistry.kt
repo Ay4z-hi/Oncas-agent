@@ -1,7 +1,6 @@
 package com.ahian.agent.tools
 
 import android.content.Context
-import android.content.Intent
 import android.util.Log
 import com.ahian.agent.access.AhianAccessibilityService
 import com.ahian.agent.data.AhianMemoryDb
@@ -67,12 +66,6 @@ class McpToolRegistry(
     @Volatile
     private var remoteMcpUrl: String = ""
 
-    @Volatile
-    private var cachedApps: String = ""
-
-    @Volatile
-    private var cachedAppsAt: Long = 0L
-
     /**
      * Called before any high-risk tool runs. Return true to allow, false to block.
      * The UI installs this to show a confirmation dialog. Default is "block".
@@ -89,23 +82,23 @@ class McpToolRegistry(
 
     // ---------------------------------------------------------------- installed apps
 
-    /** Display names of launchable apps, comma separated, cached for a few minutes. */
+    /**
+     * Display names of launchable apps, comma separated. Read from the shared in-memory
+     * cache that refreshes on app install and uninstall.
+     */
     fun installedAppSummary(): String {
-        val now = System.currentTimeMillis()
-        val cached = cachedApps
-        if (cached.isNotEmpty() && now - cachedAppsAt < APP_CACHE_MS) return cached
-        val names = launchableApps()
-        val summary = names.joinToString(", ")
-        cachedApps = summary
-        cachedAppsAt = now
-        return summary
+        val cached = InstalledAppsCache.summary()
+        if (cached.isNotEmpty()) return cached
+        InstalledAppsCache.start(appContext)
+        return InstalledAppsCache.summary()
     }
 
     fun launchableApps(): List<String> {
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        @Suppress("DEPRECATION")
-        val list = appContext.packageManager.queryIntentActivities(intent, 0)
-        return list.map { it.loadLabel(appContext.packageManager).toString().trim() }
+        val names = InstalledAppsCache.names()
+        if (names.isNotEmpty()) return names
+        val pm = appContext.packageManager
+        return InstalledAppsCache.launchables(appContext)
+            .map { it.loadLabel(pm).toString().trim() }
             .filter { it.isNotEmpty() }
             .distinct()
             .sorted()
@@ -285,7 +278,6 @@ class McpToolRegistry(
     companion object {
         private const val TAG = "AhianTools"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-        private const val APP_CACHE_MS = 5 * 60 * 1000L
         val BUILT_IN_TOOLS = setOf(
             "read_screen_tree", "open_app", "list_installed_apps", "tap_text", "tap_coordinates",
             "type_text", "scroll", "press_home", "press_back", "remember_fact", "forget_fact"

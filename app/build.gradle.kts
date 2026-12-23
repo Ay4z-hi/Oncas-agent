@@ -61,6 +61,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // Unpacks the optional tar.bz2 offline voice models.
+    implementation("org.apache.commons:commons-compress:1.26.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

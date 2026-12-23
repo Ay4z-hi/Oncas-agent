@@ -10,11 +10,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.io.File
 import java.util.Locale
 import kotlin.random.Random
 
@@ -334,88 +329,32 @@ class PushToTalk(private val context: Context) {
 }
 
 /**
- * Download slots for the optional on-device brain. Nothing here is bundled in the APK.
- * Sherpa-ONNX keyword spotting needs about 2-5 MB, a quantized offline STT model needs
- * about 40-75 MB. Reported default budget: 0 MB. Total with both: under 90 MB.
+ * Shared speaking flag. The wake service reads it to mute listening while Ahian talks,
+ * so its own voice never triggers the wake word.
  */
-object OnDeviceModelCatalog {
-
-    const val TOTAL_BUDGET_MB = 90
-    const val DEFAULT_ENGINE_SIZE_MB = 0
-
-    data class ModelSpec(
-        val id: String,
-        val label: String,
-        val approxSizeMb: Int,
-        val downloadUrl: String,
-        val fileName: String,
-        val note: String
-    )
-
-    val wakeWord = ModelSpec(
-        id = "sherpa-onnx-kws",
-        label = "Sherpa-ONNX keyword spotter (\"Hey Ahian\")",
-        approxSizeMb = 3,
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models",
-        fileName = "sherpa-onnx-kws.zip",
-        note = "Optional. Unpack into filesDir/ahian/models and implement WakeWordEngine around Sherpa-ONNX."
-    )
-
-    val offlineStt = ModelSpec(
-        id = "whisper-tiny.en-q8",
-        label = "Whisper tiny.en (quantized, offline STT)",
-        approxSizeMb = 45,
-        downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-tiny.en",
-        fileName = "sherpa-onnx-whisper-tiny.en.tar.bz2",
-        note = "Optional. 40-75 MB depending on quantization. Runs fully offline through Sherpa-ONNX."
-    )
-
-    fun budgetSummary(): String =
-        "Default: ${SystemSpeechEngine::class.simpleName} (0 MB). " +
-            "Optional: wake word ~${wakeWord.approxSizeMb} MB + offline STT ~${offlineStt.approxSizeMb} MB. " +
-            "Budget $TOTAL_BUDGET_MB MB."
+object SpeechBus {
+    @Volatile
+    var speaking: Boolean = false
 }
 
-/** Downloads an optional model into the app's private storage. Not used by default. */
-object ModelDownloader {
+/** Live voice state for the Diagnostics panel, so a fault takes 5 seconds to find. */
+object VoiceDiagnostics {
+    @Volatile
+    var engineName: String = "not started"
 
-    private val client = OkHttpClient()
+    @Volatile
+    var state: String = "idle"
 
-    suspend fun download(
-        spec: OnDeviceModelCatalog.ModelSpec,
-        destinationDir: File,
-        onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> }
-    ): Result<File> = withContext(Dispatchers.IO) {
-        try {
-            if (!destinationDir.exists() && !destinationDir.mkdirs()) {
-                return@withContext Result.failure(IllegalStateException("Cannot create ${destinationDir.path}"))
-            }
-            val target = File(destinationDir, spec.fileName)
-            val request = Request.Builder().url(spec.downloadUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("HTTP ${response.code}"))
-                }
-                val body = response.body ?: return@withContext Result.failure(IllegalStateException("Empty body"))
-                val total = body.contentLength()
-                body.byteStream().use { input ->
-                    target.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var downloaded = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            downloaded += read
-                            onProgress(downloaded, total)
-                        }
-                    }
-                }
-            }
-            Result.success(target)
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
+    @Volatile
+    var lastError: String = "none"
+
+    fun record(engine: String, status: String) {
+        engineName = engine
+        state = status
+    }
+
+    fun error(message: String) {
+        lastError = message.take(160)
     }
 }
 
@@ -434,6 +373,28 @@ class AhianSpeaker(context: Context) {
                 } catch (t: Throwable) {
                     Log.w("AhianSpeaker", "Language not available", t)
                 }
+                tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        SpeechBus.speaking = true
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        SpeechBus.speaking = false
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        SpeechBus.speaking = false
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        SpeechBus.speaking = false
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        SpeechBus.speaking = false
+                    }
+                })
             }
         }
     }
@@ -452,6 +413,7 @@ class AhianSpeaker(context: Context) {
 
     fun stop() {
         tts?.stop()
+        SpeechBus.speaking = false
     }
 
     fun shutdown() {
@@ -459,6 +421,7 @@ class AhianSpeaker(context: Context) {
         tts?.shutdown()
         tts = null
         ready = false
+        SpeechBus.speaking = false
     }
 
     companion object {
