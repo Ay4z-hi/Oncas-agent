@@ -28,11 +28,10 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
-import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
-import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -472,9 +471,10 @@ class AhianOverlayService : Service() {
         }
 
         /**
-         * Moves the pointer to the target with a human hand: a slightly curved quadratic
-         * Bézier path, a small damped wobble and a soft spring settle on arrival. The tap
-         * ripple plays when the pointer lands.
+         * Moves the pointer the way a human hand does: a cubic Bézier arc with both control
+         * points pushed sideways off the straight line, evaluated by hand on every frame.
+         * The bend side is random per move, so two jumps to the same place still look
+         * different. The tap ripple plays when the pointer lands.
          */
         fun moveCursor(
             targetX: Float,
@@ -489,39 +489,50 @@ class AhianOverlayService : Service() {
             val startY = cursorY
             val dx = targetX - startX
             val dy = targetY - startY
-            val distance = hypot(dx, dy)
+            val dist = hypot(dx, dy)
 
-            // A natural arc perpendicular to the travel vector, randomized each move.
-            val arc = (distance * 0.12f).coerceIn(6f * density, 54f * density) *
-                (if (Random.nextBoolean()) 1f else -1f) *
-                (0.55f + Random.nextFloat() * 0.45f)
-            val perpX = if (distance > 1f) -dy / distance else 0f
-            val perpY = if (distance > 1f) dx / distance else 0f
-            val controlX = (startX + targetX) / 2f + perpX * arc
-            val controlY = (startY + targetY) / 2f + perpY * arc
-            val wobbleAmp = 2.4f * density * (0.6f + Random.nextFloat() * 0.6f)
-            val wobbleCycles = 1.6f + Random.nextFloat() * 0.9f
+            // Unit vector at 90 degrees to the travel line: the bend goes along it.
+            val perpX = if (dist > 1f) -dy / dist else 0f
+            val perpY = if (dist > 1f) dx / dist else 0f
 
-            // Snappy travel: 180 to 240 ms, depending on the distance.
-            val travel = (durationMs + (distance / 40f).toLong()).coerceIn(180L, 240L)
+            // Random side per move, so the hand never repeats the same arc.
+            val side = if (Random.nextBoolean()) 1f else -1f
+
+            // P1 sits at 30% of the line, pushed 18-28% of dist sideways (48dp-130dp).
+            val bend1 = (dist * (0.18f + Random.nextFloat() * 0.10f))
+                .coerceIn(MIN_BEND_DP * density, MAX_BEND_DP * density) * side
+            // P2 sits at 72% of the line. Long jumps curve back the other way (a soft S),
+            // short ones keep the same side with a smaller bend.
+            val bend2Raw = dist * (0.08f + Random.nextFloat() * 0.08f)
+            val bend2 = if (dist > LONG_JUMP_DP * density) {
+                -bend2Raw * side * 0.55f
+            } else {
+                bend2Raw * side * 0.8f
+            }
+
+            val p1x = startX + dx * 0.30f + perpX * bend1
+            val p1y = startY + dy * 0.30f + perpY * bend1
+            val p2x = startX + dx * 0.72f + perpX * bend2
+            val p2y = startY + dy * 0.72f + perpY * bend2
+
+            // Short taps stay snappy (280 ms), long sweeps take 420 ms.
+            val span = (dist / (640f * density)).coerceIn(0f, 1f)
+            val travel = maxOf(durationMs, (280f + 140f * span).toLong()).coerceAtMost(420L)
+
             moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = travel
-                interpolator = OvershootInterpolator(0.9f)
+                // Ease-in-out with a soft overshoot feel at the end.
+                interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
                 addUpdateListener {
                     val t = it.animatedValue as Float
                     val u = 1f - t
-                    // Quadratic Bézier point.
-                    var x = u * u * startX + 2f * u * t * controlX + t * t * targetX
-                    var y = u * u * startY + 2f * u * t * controlY + t * t * targetY
-                    // Hand-like micro-wobble that dies out on arrival.
-                    val damp = (1f - t).coerceIn(0f, 1f)
-                    val wobble = sin(t * wobbleCycles * Math.PI.toFloat() * 2f) * wobbleAmp * damp
-                    if (distance > 1f) {
-                        x += perpX * wobble
-                        y += perpY * wobble
-                    }
-                    cursorX = x
-                    cursorY = y
+                    // Cubic Bézier: B(t) = (1-t)^3 P0 + 3(1-t)^2 t P1 + 3(1-t) t^2 P2 + t^3 P3.
+                    val a = u * u * u
+                    val b = 3f * u * u * t
+                    val c = 3f * u * t * t
+                    val d = t * t * t
+                    cursorX = a * startX + b * p1x + c * p2x + d * targetX
+                    cursorY = a * startY + b * p1y + c * p2y + d * targetY
                     cursorAlpha = maxOf(cursorAlpha, minOf(1f, t * 3f))
                     invalidate()
                 }
@@ -659,9 +670,14 @@ class AhianOverlayService : Service() {
             canvas.drawPath(pointerPath, pointerOutline)
             canvas.restore()
 
-            // Very small "ahian" label floating right above the pointer tip.
+            // Very small "ahian" label floating right above the pointer tip. It is drawn in
+            // the same frame as the tip, so it never lags or jitters behind it.
             labelPaint.alpha = (alpha * 0.72f).toInt().coerceIn(0, 255)
-            canvas.drawText("ahian", cursorX - 1.5f * density, cursorY - 4f * density, labelPaint)
+            val labelWidth = labelPaint.measureText(LABEL)
+            val labelX = (cursorX - 1.5f * density)
+                .coerceIn(2f * density, (width - labelWidth - 2f * density).coerceAtLeast(2f * density))
+            val labelY = (cursorY - 4f * density).coerceAtLeast(labelPaint.textSize)
+            canvas.drawText(LABEL, labelX, labelY, labelPaint)
         }
 
         companion object {
@@ -670,6 +686,10 @@ class AhianOverlayService : Service() {
             val CURSOR_COLOR: Int = Color.parseColor("#F4F4F5")
             val OUTLINE_COLOR: Int = Color.parseColor("#0B0B0C")
             const val CAPTION_HOLD_MS = 2500L
+            const val MIN_BEND_DP = 48f
+            const val MAX_BEND_DP = 130f
+            const val LONG_JUMP_DP = 300f
+            const val LABEL = "ahian"
         }
     }
 

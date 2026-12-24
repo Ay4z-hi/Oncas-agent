@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -90,6 +91,41 @@ object AgentController {
     fun runCommand(command: String, config: VaultConfig, spoken: Boolean): Boolean {
         val trimmed = command.trim()
         if (trimmed.isEmpty()) return false
+        return start(trimmed, config, spoken) { runner -> runner.runCommand(config, trimmed) }
+    }
+
+    /**
+     * Picks up the paused conversation at the exact step where it stopped, so the model
+     * keeps its plan and its tool results instead of starting the task again.
+     */
+    fun continueCommand(config: VaultConfig): Boolean {
+        val runner = agent
+        if (runner == null) {
+            log("ERROR", "The agent is not ready yet. Open the Ahian app once.")
+            return false
+        }
+        if (isRunning) {
+            log("AHAIN", "Still working on the last command.")
+            return false
+        }
+        if (!runner.hasPausedTask()) {
+            log("AHAIN", "There is nothing to continue.")
+            return false
+        }
+        return start("Continue", config, spoken = false) { paused -> paused.resume(config) }
+    }
+
+    /** True while a paused task waits for Continue. */
+    fun canContinue(): Boolean = agent?.hasPausedTask() == true
+
+    private fun start(
+        command: String,
+        config: VaultConfig,
+        spoken: Boolean,
+        events: (AhianAgent) -> Flow<AgentEvent>
+    ): Boolean {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return false
         if (isRunning) {
             log("AHAIN", "Still working on the last command.")
             return false
@@ -138,7 +174,7 @@ object AgentController {
                 if (spoken) speaker?.speakAck()
                 log("LLM", "LLM_CALLED: ${config.model.ifBlank { "model" }}")
 
-                runner.runCommand(config, trimmed).collect { event ->
+                events(runner).collect { event ->
                     when (event) {
                         is AgentEvent.Log -> log("AHAIN", event.text)
                         is AgentEvent.Step -> log("TOOL", event.text)

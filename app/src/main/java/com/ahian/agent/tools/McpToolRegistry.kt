@@ -5,6 +5,7 @@ import android.util.Log
 import com.ahian.agent.access.AhianAccessibilityService
 import com.ahian.agent.data.AhianMemoryDb
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -84,6 +85,12 @@ class McpToolRegistry(
         remoteMcpUrl = mcpUrl.trim()
     }
 
+    /** Hash of the screen as it looked after the last tool call. */
+    @Volatile
+    private var lastScreenHash: String = ""
+
+    fun currentScreenHash(): String = lastScreenHash
+
     fun hasRemoteMcp(): Boolean = remoteMcpUrl.isNotBlank()
 
     // ---------------------------------------------------------------- installed apps
@@ -125,6 +132,7 @@ class McpToolRegistry(
         tools.put(tool("tap_coordinates", "Tap a screen point in pixels.", props { it.put("x", intProp("Horizontal pixel.")).put("y", intProp("Vertical pixel.")) }, JSONArray().put("x").put("y")))
         tools.put(tool("type_text", "Type text into the focused editable field using ACTION_SET_TEXT.", props { it.put("text", stringProp("Text to type.")) }, JSONArray().put("text")))
         tools.put(tool("scroll", "Scroll the screen up or down.", props { it.put("direction", enumStringProp("Scroll direction: up or down.", "up", "down")) }, JSONArray().put("direction")))
+        tools.put(tool("wait_ms", "Wait a short moment for an app to load or a screen to change, then read the screen. Use this instead of calling read_screen_tree again and again.", props { it.put("ms", intProp("Milliseconds to wait (200-2000, default 600).")) }, JSONArray()))
         tools.put(tool("press_home", "Go to the device home screen.", props { }, JSONArray()))
         tools.put(tool("press_back", "Send the global back action.", props { }, JSONArray()))
         tools.put(tool("remember_fact", "Save a durable fact about the user, such as an app alias, a contact nickname or a preference.", props { it.put("key", stringProp("Short key, e.g. Browser")).put("value", stringProp("Value, e.g. Firefox")) }, JSONArray().put("key").put("value")))
@@ -173,7 +181,12 @@ class McpToolRegistry(
 
         return try {
             if (name in BUILT_IN_TOOLS) {
-                withContext(Dispatchers.Main) { runBuiltIn(name, args) }
+                withContext(Dispatchers.Main) {
+                    val result = runBuiltIn(name, args)
+                    // Freshen the screen hash on the main thread, after the action.
+                    lastScreenHash = AhianAccessibilityService.instance?.screenHash().orEmpty()
+                    result
+                }
             } else if (hasRemoteMcp()) {
                 callRemoteTool(name, args)
             } else {
@@ -222,6 +235,11 @@ class McpToolRegistry(
                 val query = args.optString("query").trim()
                 return NativeIntents.playMedia(appContext, query)
                     ?: "error: no music app accepted \"$query\""
+            }
+            "wait_ms" -> {
+                val ms = args.optInt("ms", DEFAULT_WAIT_MS).coerceIn(MIN_WAIT_MS, MAX_WAIT_MS)
+                delay(ms.toLong())
+                return "waited $ms ms"
             }
         }
 
@@ -314,10 +332,14 @@ class McpToolRegistry(
     companion object {
         private const val TAG = "AhianTools"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val MIN_WAIT_MS = 200
+        private const val MAX_WAIT_MS = 2000
+        private const val DEFAULT_WAIT_MS = 600
+
         val BUILT_IN_TOOLS = setOf(
             "read_screen_tree", "open_app", "list_installed_apps", "tap_text", "tap_coordinates",
             "type_text", "scroll", "press_home", "press_back", "remember_fact", "forget_fact",
-            "open_url", "web_search", "dial_number", "play_media"
+            "open_url", "web_search", "dial_number", "play_media", "wait_ms"
         )
     }
 }

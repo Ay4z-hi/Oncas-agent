@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
@@ -180,9 +181,12 @@ class LlmClient(private val client: OkHttpClient = defaultClient()) {
 
 /**
  * The agent loop: sends the system prompt (with local memory and installed apps) and the
- * user command, then runs up to 8 LLM steps. Tool calls are executed through
- * [McpToolRegistry] and every step is emitted as an [AgentEvent]. Cancel the collecting
- * coroutine to stop.
+ * user command, then runs up to [VaultConfig.maxSteps] LLM steps (30 by default). Tool
+ * calls are executed through [McpToolRegistry] and every step is emitted as an
+ * [AgentEvent]. Cancel the collecting coroutine to stop.
+ *
+ * When the loop stops before the model is done (step limit or a repeated tool), it keeps
+ * the conversation and [resume] continues it, so a long task is never restarted.
  */
 class AhianAgent(
     private val llm: LlmClient,
@@ -191,23 +195,70 @@ class AhianAgent(
     private val installedApps: () -> String = { "" }
 ) {
 
+    private val pauseLock = Any()
+
+    /** The exact conversation that stopped, kept so Continue resumes it. */
+    @Volatile
+    private var pausedMessages: JSONArray? = null
+
     /** Alias kept for callers that read better as "runCommand". */
     fun runCommand(config: VaultConfig, command: String): Flow<AgentEvent> = run(config, command)
 
     fun run(config: VaultConfig, command: String): Flow<AgentEvent> = flow {
         registry.updateRemote(config.remoteMcpUrl)
+        clearPause()
 
         val messages = JSONArray()
         messages.put(JSONObject().put("role", "system").put("content", buildSystemPrompt()))
         messages.put(JSONObject().put("role", "user").put("content", command))
 
+        runLoop(config, messages, config.maxSteps, this)
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * Continues the paused conversation exactly where the last run stopped: the whole
+     * message list goes back to the model, so the task is not restarted.
+     */
+    fun resume(config: VaultConfig): Flow<AgentEvent> = flow {
+        val saved = takePausedMessages()
+        if (saved == null) {
+            emit(AgentEvent.Final("There is nothing to continue."))
+            return@flow
+        }
+        registry.updateRemote(config.remoteMcpUrl)
+        runLoop(config, saved, config.maxSteps, this)
+    }.flowOn(Dispatchers.IO)
+
+    /** True while a paused conversation waits for Continue. */
+    fun hasPausedTask(): Boolean = synchronized(pauseLock) { pausedMessages != null }
+
+    fun clearPause() {
+        synchronized(pauseLock) { pausedMessages = null }
+    }
+
+    private fun storePause(messages: JSONArray) {
+        synchronized(pauseLock) { pausedMessages = JSONArray(messages.toString()) }
+    }
+
+    private fun takePausedMessages(): JSONArray? = synchronized(pauseLock) {
+        pausedMessages.also { pausedMessages = null }
+    }
+
+    private suspend fun runLoop(
+        config: VaultConfig,
+        messages: JSONArray,
+        maxSteps: Int,
+        out: FlowCollector<AgentEvent>
+    ) {
         val tools = registry.openAiToolSchemas()
         var step = 0
+        var lastSignature = ""
+        var repeatCount = 0
 
-        while (step < MAX_STEPS) {
+        while (step < maxSteps) {
             currentCoroutineContext().ensureActive()
             step++
-            emit(AgentEvent.Log("Thinking (step $step/$MAX_STEPS)..."))
+            out.emit(AgentEvent.Log("Thinking (step $step/$maxSteps)..."))
 
             val response = llm.chat(config, messages, tools)
             val message = response.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
@@ -216,8 +267,8 @@ class AhianAgent(
             val toolCalls = message.optJSONArray("tool_calls")
 
             if (toolCalls == null || toolCalls.length() == 0) {
-                emit(AgentEvent.Final(content.ifEmpty { "I did not get an answer. Try again." }))
-                return@flow
+                out.emit(AgentEvent.Final(content.ifEmpty { "I did not get an answer. Try again." }))
+                return
             }
 
             val assistantEcho = JSONObject().put("role", "assistant")
@@ -234,9 +285,9 @@ class AhianAgent(
                 val rawArgs = function?.optString("arguments").orEmpty().ifBlank { "{}" }
                 val args = runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() }
 
-                emit(AgentEvent.Step("$name(${rawArgs.take(200)})"))
+                out.emit(AgentEvent.Step("$name(${rawArgs.take(200)})"))
                 val result = registry.execute(name, args)
-                emit(AgentEvent.StepResult(name, result))
+                out.emit(AgentEvent.StepResult(name, result))
 
                 messages.put(
                     JSONObject()
@@ -245,11 +296,27 @@ class AhianAgent(
                         .put("name", name)
                         .put("content", result)
                 )
+
+                // Loop guard: same tool, same arguments, same screen three times in a
+                // row means the model is stuck. Pause instead of burning the budget.
+                val signature = "$name|${args.toString()}|${registry.currentScreenHash()}"
+                if (signature == lastSignature) {
+                    repeatCount++
+                } else {
+                    lastSignature = signature
+                    repeatCount = 1
+                }
+                if (repeatCount >= REPEAT_LIMIT) {
+                    storePause(messages)
+                    out.emit(AgentEvent.Final("Stuck repeating $name. Tap Continue to keep going."))
+                    return
+                }
             }
         }
 
-        emit(AgentEvent.Final("I stopped after $MAX_STEPS steps. Tell me what to do next."))
-    }.flowOn(Dispatchers.IO)
+        storePause(messages)
+        out.emit(AgentEvent.Final("Paused at step limit ($step steps). Tap Continue to keep going."))
+    }
 
     private fun buildSystemPrompt(): String = buildString {
         appendLine("You are Ahian, an AI agent that controls an Android phone for its owner.")
@@ -259,7 +326,8 @@ class AhianAgent(
         appendLine("- Prefer one direct intent tool over slow manual tapping: open_url for a site or a YouTube search, web_search for a question, play_media for music, dial_number for the dialer, open_app for a plain app launch. These finish in one step.")
         appendLine("- Only use read_screen_tree and tap_text/tap_coordinates for navigation inside an app, for example tapping a specific WhatsApp contact or a button with no direct intent.")
         appendLine("- If the user asks to open an app, call open_app at once with the best matching name. Do not ask first.")
-        appendLine("- Use read_screen_tree to see the screen before guessing coordinates.")
+        appendLine("- Use read_screen_tree to see the screen before guessing coordinates, and never call it more than twice in a row.")
+        appendLine("- After open_app, or after a tap that starts a screen change, call wait_ms with about 600 ms once, then read the screen. Do not loop read_screen_tree to wait for a slow app.")
         appendLine("- Use tap_text when an element has clear text. Use tap_coordinates only when needed.")
         appendLine("- Use list_installed_apps only when you are not sure what is installed.")
         appendLine("- For a multi-step task (for example: open WhatsApp, search for a contact, tap the call button), work step by step: open_app or press_home, then read_screen_tree, then tap_text or type_text, then scroll when the target is not on screen. Check the result of each step before the next one.")
@@ -280,6 +348,7 @@ class AhianAgent(
     }
 
     companion object {
-        const val MAX_STEPS = 8
+        /** Fires the loop guard on the third identical call in a row. */
+        private const val REPEAT_LIMIT = 3
     }
 }

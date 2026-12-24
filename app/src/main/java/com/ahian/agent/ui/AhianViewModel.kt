@@ -100,6 +100,12 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     var mcpUrl by mutableStateOf("")
     var showKey by mutableStateOf(false)
 
+    /** Step budget for one command: 15, 30 or 50. */
+    var maxSteps by mutableStateOf(VaultConfig.DEFAULT_MAX_STEPS)
+
+    /** True while a paused command waits for Continue. */
+    var canContinue by mutableStateOf(false)
+
     var newFactKey by mutableStateOf("")
     var newFactValue by mutableStateOf("")
 
@@ -133,6 +139,10 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         isRunning = running
     }
 
+    override fun onFinal(text: String) {
+        canContinue = text.startsWith("Paused at step limit") || text.startsWith("Stuck repeating")
+    }
+
     override fun onCommandDone(command: String, durationMs: Long, source: String, reply: String) {
         history = (listOf(CommandRecord(command, durationMs, source, reply)) + history).take(10)
     }
@@ -146,6 +156,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         baseUrl = config.baseUrl
         model = config.model
         mcpUrl = config.remoteMcpUrl
+        maxSteps = config.maxSteps
         configStatus = if (config.isConfigured) "Loaded saved settings for ${config.provider}." else "No key saved yet."
     }
 
@@ -175,7 +186,8 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         apiKey = apiKey,
         baseUrl = baseUrl,
         model = model,
-        remoteMcpUrl = mcpUrl
+        remoteMcpUrl = mcpUrl,
+        maxSteps = maxSteps
     ).sanitized()
 
     fun saveConfig(): Boolean {
@@ -242,6 +254,12 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
                 }
             )
         }
+    }
+
+    /** Changes the step budget and saves it with the rest of the BYOK settings. */
+    fun chooseMaxSteps(steps: Int) {
+        maxSteps = VaultConfig.coerceSteps(steps)
+        if (currentConfig().isConfigured) saveConfig()
     }
 
     fun applyModel(name: String) {
@@ -409,7 +427,20 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
             return
         }
         if (command == trimmed) command = ""
+        canContinue = false
         AgentController.runCommand(trimmed, currentConfig(), spoken)
+    }
+
+    /** Continues the paused task from the exact step where it stopped. */
+    fun continueAgent() {
+        if (AgentController.isRunning) return
+        if (!AgentController.canContinue()) {
+            canContinue = false
+            logLine("AHAIN", "There is nothing to continue.")
+            return
+        }
+        canContinue = false
+        AgentController.continueCommand(currentConfig())
     }
 
     fun stopAgent() {

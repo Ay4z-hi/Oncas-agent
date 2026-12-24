@@ -181,6 +181,24 @@ class AhianAccessibilityService : AccessibilityService() {
     /** Returns the visible screen tree as a compact string for tool output. */
     fun readScreenTreeJson(maxNodes: Int = 80): String = readScreenTree(maxNodes).toString()
 
+    /**
+     * Short hash of what is on screen right now: package plus the first labels and
+     * positions. The agent uses it to see that a repeated tool call changes nothing.
+     */
+    fun screenHash(maxNodes: Int = 40): String {
+        val root = rootInActiveWindow ?: return "no-window"
+        val nodes = mutableListOf<JSONObject>()
+        collectNodes(root, nodes, maxNodes)
+        val builder = StringBuilder(root.packageName?.toString().orEmpty())
+        nodes.forEach { node ->
+            builder.append(node.optString("t"))
+                .append(node.optString("d"))
+                .append(node.optInt("x"))
+                .append(node.optInt("y"))
+        }
+        return builder.toString().hashCode().toString()
+    }
+
     // ---------------------------------------------------------------- actions
 
     fun tapText(target: String): String {

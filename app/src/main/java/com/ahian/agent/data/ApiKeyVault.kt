@@ -25,7 +25,9 @@ data class VaultConfig(
     val apiKey: String = "",
     val baseUrl: String = LlmProvider.OPENAI.baseUrl,
     val model: String = LlmProvider.OPENAI.model,
-    val remoteMcpUrl: String = ""
+    val remoteMcpUrl: String = "",
+    /** How many tool steps one command may take before Ahian pauses. */
+    val maxSteps: Int = DEFAULT_MAX_STEPS
 ) {
     val isConfigured: Boolean
         get() = apiKey.isNotBlank() && baseUrl.isNotBlank() && model.isNotBlank()
@@ -42,7 +44,8 @@ data class VaultConfig(
         apiKey = cleanToken(apiKey),
         baseUrl = cleanToken(baseUrl),
         model = cleanToken(model),
-        remoteMcpUrl = remoteMcpUrl.trim()
+        remoteMcpUrl = remoteMcpUrl.trim(),
+        maxSteps = coerceSteps(maxSteps)
     )
 
     /** Base URL without a trailing slash and without a /chat/completions suffix. */
@@ -55,6 +58,19 @@ data class VaultConfig(
     }
 
     companion object {
+        /** Step budget by default: long enough for a real multi-screen task. */
+        const val DEFAULT_MAX_STEPS = 30
+
+        /** The three step budgets the BYOK tab offers. */
+        val STEP_CHOICES = listOf(15, 30, 50)
+
+        /** Snaps any value to 15, 30 or 50, so a stale save cannot break a run. */
+        fun coerceSteps(value: Int): Int = when {
+            value <= 15 -> 15
+            value <= 30 -> 30
+            else -> 50
+        }
+
         /**
          * Keys, model IDs and URLs never contain whitespace. Strip all of it, including
          * newlines pasted from a password manager.
@@ -99,7 +115,8 @@ class ApiKeyVault(context: Context) {
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             baseUrl = prefs.getString(KEY_BASE_URL, provider.baseUrl).orEmpty(),
             model = prefs.getString(KEY_MODEL, provider.model).orEmpty(),
-            remoteMcpUrl = prefs.getString(KEY_MCP_URL, "").orEmpty()
+            remoteMcpUrl = prefs.getString(KEY_MCP_URL, "").orEmpty(),
+            maxSteps = prefs.getInt(KEY_MAX_STEPS, VaultConfig.DEFAULT_MAX_STEPS)
         ).sanitized()
     }
 
@@ -111,6 +128,7 @@ class ApiKeyVault(context: Context) {
             .putString(KEY_BASE_URL, clean.endpointBase())
             .putString(KEY_MODEL, clean.model)
             .putString(KEY_MCP_URL, clean.remoteMcpUrl)
+            .putInt(KEY_MAX_STEPS, clean.maxSteps)
             .apply()
     }
 
@@ -127,5 +145,6 @@ class ApiKeyVault(context: Context) {
         const val KEY_BASE_URL = "base_url"
         const val KEY_MODEL = "model"
         const val KEY_MCP_URL = "remote_mcp_url"
+        const val KEY_MAX_STEPS = "max_steps"
     }
 }

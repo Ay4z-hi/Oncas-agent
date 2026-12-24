@@ -99,6 +99,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.ahian.agent.access.AhianAccessibilityService
 import com.ahian.agent.data.LlmProvider
 import com.ahian.agent.data.MemoryFact
+import com.ahian.agent.data.VaultConfig
 import com.ahian.agent.ui.AhianColors
 import com.ahian.agent.ui.AhianOverlayService
 import com.ahian.agent.ui.AhianTheme
@@ -441,6 +442,20 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
                 border = BorderStroke(1.dp, AhianColors.Border),
                 modifier = Modifier.weight(1f)
             ) { Text("Stop", color = AhianColors.TextPrimary) }
+        }
+
+        // Shows only after a pause, so the next tap continues the same task.
+        if (vm.canContinue) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { vm.continueAgent() },
+                enabled = !vm.isRunning,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, AhianColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Continue" }
+            ) { Text("Continue", color = AhianColors.TextPrimary) }
         }
 
         AnimatedVisibility(visible = vm.isPushingToTalk) {
@@ -1049,6 +1064,39 @@ private fun ByokTab(vm: AhianViewModel) {
                 Text(
                     if (vm.testing) "Testing..." else "Test connection",
                     color = AhianColors.TextPrimary
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("Steps per command")
+        Text(
+            "Ahian pauses at the limit. Tap Continue on the Agent tab to keep going.",
+            style = MaterialTheme.typography.bodySmall,
+            color = AhianColors.TextSecondary,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            VaultConfig.STEP_CHOICES.forEach { steps ->
+                FilterChip(
+                    selected = vm.maxSteps == steps,
+                    onClick = { vm.chooseMaxSteps(steps) },
+                    label = { Text("$steps", fontSize = 13.sp) },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.semantics { contentDescription = "Step limit $steps" },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = AhianColors.Input,
+                        labelColor = AhianColors.TextSecondary,
+                        selectedContainerColor = AhianColors.Accent,
+                        selectedLabelColor = AhianColors.Background
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = vm.maxSteps == steps,
+                        borderColor = AhianColors.Border,
+                        selectedBorderColor = AhianColors.Accent
+                    )
                 )
             }
         }
