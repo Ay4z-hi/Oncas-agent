@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.ahian.agent.data.AppSettings
 import com.ahian.agent.tools.InstalledAppsCache
 import com.ahian.agent.ui.AhianOverlayService
 import org.json.JSONArray
@@ -195,6 +196,7 @@ class AhianAccessibilityService : AccessibilityService() {
         }
 
         if (clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            AppSettings.tick(this)
             return "tapped \"$wanted\""
         }
         if (clickable.isEditable) {
@@ -218,6 +220,8 @@ class AhianAccessibilityService : AccessibilityService() {
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 80L))
             .build()
         val dispatched = dispatchGesture(gesture, null, null)
+        // The pointer has landed and the tap fires: one crisp tick, if the user wants it.
+        if (dispatched) AppSettings.tick(this)
         return if (dispatched) "tapped at ($x, $y)" else "error: gesture was not dispatched"
     }
 

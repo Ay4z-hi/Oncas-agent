@@ -33,6 +33,13 @@ object AgentController {
 
         /** The agent spoke its final answer. */
         fun onFinal(text: String) = Unit
+
+        /**
+         * One finished command with its speed metrics.
+         *
+         * @param source "Offline" for the local fast path, "Cloud" for the agent loop.
+         */
+        fun onCommandDone(command: String, durationMs: Long, source: String, reply: String) = Unit
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -96,6 +103,7 @@ object AgentController {
 
         isRunning = true
         notifyRunning(true)
+        val startedAt = android.os.SystemClock.elapsedRealtime()
         log("YOU", trimmed)
         log("ROUTER", "DISPATCHED_TO_ROUTER")
 
@@ -115,6 +123,7 @@ object AgentController {
                     overlay?.setStatus(AhianOverlayService.Status.SPEAKING)
                     speaker?.speak(local.reply)
                     notifyFinal(local.reply)
+                    notifyDone(trimmed, startedAt, "Offline", local.reply)
                     return@launch
                 }
 
@@ -140,6 +149,7 @@ object AgentController {
                             overlay?.showCaption(event.text)
                             speaker?.speak(event.text)
                             notifyFinal(event.text)
+                            notifyDone(trimmed, startedAt, "Cloud", event.text)
                         }
                     }
                 }
@@ -176,6 +186,13 @@ object AgentController {
 
     private fun notifyFinal(text: String) {
         listeners.forEach { listener -> runCatching { listener.onFinal(text) } }
+    }
+
+    private fun notifyDone(command: String, startedAt: Long, source: String, reply: String) {
+        val duration = android.os.SystemClock.elapsedRealtime() - startedAt
+        listeners.forEach { listener ->
+            runCatching { listener.onCommandDone(command, duration, source, reply) }
+        }
     }
 
     private const val TAG = "AhianAgentRunner"

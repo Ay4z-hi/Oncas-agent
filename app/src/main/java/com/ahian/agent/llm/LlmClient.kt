@@ -266,6 +266,7 @@ class AhianAgent(
         appendLine("- Every tap, type and scroll moves an on-screen pointer first, so the user sees each action. Prefer tap_text over tap_coordinates, and never skip read_screen_tree before guessing a coordinate.")
         appendLine("- Placing a call or sending a message to a new or risky contact needs the user's confirmation. Ask first, then act.")
         appendLine("- Use remember_fact when the user tells you a habit, alias, nickname or preference.")
+        appendLine("- If the user asks to run, start or do the cursor test, or to test the cursor, call open_app with name \"Cursor Test\". Ahian drives the benchmark, reads the scorecard and reports the time and grade.")
         appendLine("- High-risk actions (payments, deleting files or accounts, messages to unknown people) may be blocked until the user confirms in the app. If blocked, stop and tell the user.")
         appendLine("- Reply in 1-2 very short, natural sentences (under about 12 words). No markdown, no bullet lists, never read raw JSON or tool output aloud.")
         appendLine("- Answer in the user's language.")

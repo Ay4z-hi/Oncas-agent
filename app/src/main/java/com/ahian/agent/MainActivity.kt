@@ -83,6 +83,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -101,6 +103,7 @@ import com.ahian.agent.ui.AhianColors
 import com.ahian.agent.ui.AhianOverlayService
 import com.ahian.agent.ui.AhianTheme
 import com.ahian.agent.ui.AhianViewModel
+import com.ahian.agent.ui.CommandRecord
 import com.ahian.agent.ui.ModelUi
 import com.ahian.agent.ui.RiskRequest
 
@@ -336,6 +339,7 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
 
     var showPermissions by rememberSaveable { mutableStateOf(false) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -604,6 +608,48 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
             }
         }
 
+        // History: the last 10 commands with their exact speed. Collapsed by default.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .toggleable(value = showHistory) { showHistory = !showHistory }
+                .padding(top = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "History",
+                style = MaterialTheme.typography.labelMedium,
+                color = AhianColors.TextSecondary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                if (vm.history.isEmpty()) "none" else "${vm.history.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = AhianColors.TextSecondary,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+            Text(
+                if (showHistory) "\u2212" else "+",
+                fontSize = 15.sp,
+                color = AhianColors.TextSecondary
+            )
+        }
+        AnimatedVisibility(visible = showHistory) {
+            Column(modifier = Modifier.animateContentSize()) {
+                if (vm.history.isEmpty()) {
+                    Text(
+                        "No commands yet. Run one to see its speed.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AhianColors.TextSecondary,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+                vm.history.forEach { record ->
+                    HistoryRow(record = record, onRerun = { vm.rerun(record) })
+                }
+            }
+        }
+
         Spacer(Modifier.height(10.dp))
 
         LazyColumn(
@@ -623,6 +669,41 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
             }
         }
         Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun HistoryRow(record: CommandRecord, onRerun: () -> Unit) {
+    Surface(
+        color = AhianColors.Surface,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, AhianColors.Border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    record.command,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AhianColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${record.durationMs} ms \u00b7 ${record.source}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AhianColors.TextSecondary
+                )
+            }
+            TextButton(onClick = onRerun) {
+                Text("Re-run", fontSize = 12.sp, color = AhianColors.TextPrimary)
+            }
+        }
     }
 }
 
@@ -716,7 +797,81 @@ private fun MemoryTab(vm: AhianViewModel) {
                 border = BorderStroke(1.dp, AhianColors.Border)
             ) { Text("Refresh", color = AhianColors.TextPrimary) }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(16.dp))
+        HorizontalDivider(color = AhianColors.Border)
+        Spacer(Modifier.height(10.dp))
+
+        // Instant routines: local macros that cost no API call.
+        Text(
+            "Instant routines",
+            style = MaterialTheme.typography.labelMedium,
+            color = AhianColors.TextSecondary
+        )
+        Text(
+            "A trigger phrase runs its actions on the phone in under 200 ms, with no cloud call. Separate the actions with commas.",
+            style = MaterialTheme.typography.bodySmall,
+            color = AhianColors.TextSecondary,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FlatField(
+                value = vm.newRoutineTrigger,
+                onValueChange = { vm.newRoutineTrigger = it },
+                label = "Trigger",
+                placeholder = "night mode",
+                modifier = Modifier.weight(1f)
+            )
+            FlatField(
+                value = vm.newRoutineActions,
+                onValueChange = { vm.newRoutineActions = it },
+                label = "Actions",
+                placeholder = "flashlight off, volume down, go home",
+                modifier = Modifier.weight(1.4f)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = { vm.addRoutine() },
+            shape = RoundedCornerShape(10.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AhianColors.Accent,
+                contentColor = AhianColors.Background
+            )
+        ) { Text("Save routine") }
+        Spacer(Modifier.height(8.dp))
+        vm.routines.forEach { routine ->
+            Surface(
+                color = AhianColors.Surface,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, AhianColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(routine.trigger, fontWeight = FontWeight.Medium, color = AhianColors.TextPrimary)
+                        Text(
+                            routine.actionsCsv,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AhianColors.TextSecondary
+                        )
+                    }
+                    TextButton(onClick = { vm.deleteRoutine(routine.trigger) }) {
+                        Text("Delete", color = AhianColors.TextSecondary, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
         HorizontalDivider(color = AhianColors.Border)
         Spacer(Modifier.height(10.dp))
 
@@ -917,7 +1072,42 @@ private fun ByokTab(vm: AhianViewModel) {
             }
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
+        HorizontalDivider(color = AhianColors.Border)
+        Spacer(Modifier.height(10.dp))
+
+        // Quiet toggle for the crisp tick when the cursor lands on a tap.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Cursor haptics",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = AhianColors.TextPrimary
+                )
+                Text(
+                    "A short tick each time the pointer lands and taps.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AhianColors.TextSecondary
+                )
+            }
+            Switch(
+                checked = vm.hapticsEnabled,
+                onCheckedChange = { vm.setHaptics(it) },
+                modifier = Modifier.semantics { contentDescription = "Cursor haptics" },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = AhianColors.Background,
+                    checkedTrackColor = AhianColors.Accent,
+                    uncheckedThumbColor = AhianColors.TextSecondary,
+                    uncheckedTrackColor = AhianColors.Input,
+                    uncheckedBorderColor = AhianColors.Border
+                )
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
         HorizontalDivider(color = AhianColors.Border)
         Spacer(Modifier.height(10.dp))
         SectionTitle("Offline voice models")

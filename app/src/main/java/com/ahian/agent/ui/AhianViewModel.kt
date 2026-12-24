@@ -11,8 +11,10 @@ import androidx.lifecycle.viewModelScope
 import com.ahian.agent.agent.AgentController
 import com.ahian.agent.data.AhianMemoryDb
 import com.ahian.agent.data.ApiKeyVault
+import com.ahian.agent.data.AppSettings
 import com.ahian.agent.data.LlmProvider
 import com.ahian.agent.data.MemoryFact
+import com.ahian.agent.data.Routine
 import com.ahian.agent.data.VaultConfig
 import com.ahian.agent.llm.AhianAgent
 import com.ahian.agent.llm.LlmClient
@@ -46,6 +48,14 @@ data class ModelUi(
     val busy: Boolean
 )
 
+/** One finished command with its measured speed and its source. */
+data class CommandRecord(
+    val command: String,
+    val durationMs: Long,
+    val source: String,
+    val reply: String
+)
+
 /** A high-risk tool call waiting for the user's yes/no. */
 data class RiskRequest(
     val tool: String,
@@ -68,6 +78,7 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
 
     val logs = mutableStateListOf<String>()
     val facts = mutableStateListOf<MemoryFact>()
+    val routines = mutableStateListOf<Routine>()
     val models = mutableStateListOf<String>()
 
     var isRunning by mutableStateOf(false)
@@ -92,9 +103,20 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     var newFactKey by mutableStateOf("")
     var newFactValue by mutableStateOf("")
 
+    var newRoutineTrigger by mutableStateOf("")
+    var newRoutineActions by mutableStateOf("")
+
+    /** Last 10 finished commands, newest first, with their exact speed. */
+    var history by mutableStateOf<List<CommandRecord>>(emptyList())
+
+    /** Quiet tactile tick when the cursor lands on a tap. */
+    var hapticsEnabled by mutableStateOf(true)
+
     init {
         loadConfig()
         refreshFacts()
+        refreshRoutines()
+        hapticsEnabled = AppSettings.hapticsEnabled(app)
         refreshModels()
         installSafetyGate()
         // One runner for the Run button, push-to-talk and the wake service.
@@ -109,6 +131,10 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
 
     override fun onRunning(running: Boolean) {
         isRunning = running
+    }
+
+    override fun onCommandDone(command: String, durationMs: Long, source: String, reply: String) {
+        history = (listOf(CommandRecord(command, durationMs, source, reply)) + history).take(10)
     }
 
     // ------------------------------------------------------------------ config
@@ -311,6 +337,45 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     fun deleteFact(key: String) {
         memoryDb.deleteFact(key)
         refreshFacts()
+    }
+
+    // ------------------------------------------------------------------ routines
+
+    fun refreshRoutines() {
+        routines.clear()
+        routines.addAll(memoryDb.allRoutines())
+    }
+
+    /** Adds a macro such as "night mode" -> "flashlight off, volume down, go home". */
+    fun addRoutine() {
+        val trigger = newRoutineTrigger.trim()
+        val actions = newRoutineActions.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (trigger.isEmpty() || actions.isEmpty()) {
+            configStatus = "A routine needs a trigger and at least one action, separated by commas."
+            return
+        }
+        memoryDb.saveRoutine(trigger, actions)
+        newRoutineTrigger = ""
+        newRoutineActions = ""
+        refreshRoutines()
+    }
+
+    fun deleteRoutine(trigger: String) {
+        memoryDb.deleteRoutine(trigger)
+        refreshRoutines()
+    }
+
+    // ------------------------------------------------------------------ haptics
+
+    fun setHaptics(enabled: Boolean) {
+        hapticsEnabled = enabled
+        AppSettings.setHapticsEnabled(getApplication(), enabled)
+    }
+
+    /** Runs a past command again, so two speeds are easy to compare. */
+    fun rerun(record: CommandRecord) {
+        if (AgentController.isRunning) return
+        runCommand(record.command)
     }
 
     // ------------------------------------------------------------------ agent

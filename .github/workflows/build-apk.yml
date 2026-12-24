@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    name: Assemble debug APK
+    name: Assemble both debug APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -30,20 +30,27 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Build debug APK
-        run: gradle assembleDebug --stacktrace --no-daemon
+      - name: Build Ahian and Cursor Test debug APKs
+        run: gradle :app:assembleDebug :cursor-test:assembleDebug --stacktrace --no-daemon
 
-      - name: Upload APK artifact
+      - name: Collect both APKs into one folder
+        run: |
+          mkdir -p artifacts
+          cp app/build/outputs/apk/debug/app-debug.apk artifacts/ahian-debug.apk
+          cp cursor-test/build/outputs/apk/debug/cursor-test-debug.apk artifacts/cursor-test-debug.apk
+          ls -lh artifacts
+
+      - name: Upload the ahian-suite-apks artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ahian-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: ahian-suite-apks
+          path: artifacts/*.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Attach APK to GitHub Release
+      - name: Attach both APKs to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: artifacts/*.apk
           generate_release_notes: true

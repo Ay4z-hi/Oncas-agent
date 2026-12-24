@@ -14,6 +14,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+
+        // sherpa-onnx ships four ABIs. Every modern phone is arm64-v8a, so the
+        // other three only add about 100 MB of unused native code.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -42,6 +48,10 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        // Compress the native .so files inside the APK instead of storing them raw.
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }

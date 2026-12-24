@@ -17,4 +17,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Ahian"
-include(":app")
+include(":app", ":cursor-test")

@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.util.Log
 import com.ahian.agent.access.AhianAccessibilityService
+import com.ahian.agent.data.AhianMemoryDb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -28,20 +29,76 @@ object OfflineCommandRouter {
      * Returns a result when the command was handled locally, or null when the command
      * must go to the cloud agent.
      */
-    suspend fun route(context: Context, command: String): Handled? = withContext(Dispatchers.Main) {
+    suspend fun route(context: Context, command: String): Handled? =
+        routeOnce(context, command, allowRoutines = true)
+
+    /**
+     * One routing pass. [allowRoutines] is false while a routine's own actions run, so a
+     * routine can never call itself again and loop.
+     */
+    private suspend fun routeOnce(
+        context: Context,
+        command: String,
+        allowRoutines: Boolean
+    ): Handled? = withContext(Dispatchers.Main) route@{
         val text = command
             .lowercase(Locale.ROOT)
             .replace(Regex("[^a-z0-9 ']"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
-        if (text.isEmpty()) return@withContext null
+        if (text.isEmpty()) return@route null
+
+        // ---- saved routines: zero latency, zero API calls ---------------------------
+
+        if (allowRoutines) {
+            val routine = runCatching { AhianMemoryDb(context).findRoutine(text) }.getOrNull()
+            if (routine != null) {
+                val replies = mutableListOf<String>()
+                val details = mutableListOf<String>()
+                for (action in routine.actions) {
+                    val handled = routeOnce(context, action, allowRoutines = false)
+                    if (handled != null) {
+                        replies.add(handled.reply)
+                        details.add(handled.detail)
+                    } else {
+                        details.add("skipped: $action")
+                    }
+                }
+                if (replies.isNotEmpty()) {
+                    return@route Handled(
+                        replies.joinToString(" "),
+                        "routine \"${routine.trigger}\" -> ${details.joinToString("; ")}"
+                    )
+                }
+                return@route Handled(
+                    "The routine ran, but none of its actions worked.",
+                    "routine \"${routine.trigger}\" -> ${details.joinToString("; ")}"
+                )
+            }
+        }
+
+        // ---- cursor test benchmark app ----------------------------------------------
+
+        if (CURSOR_TEST.matches(text)) {
+            if (!CursorTestRunner.isInstalled(context)) {
+                return@route Handled(
+                    "The Cursor Test app is not installed.",
+                    "cursor test: com.ahian.cursortest not installed"
+                )
+            }
+            CursorTestRunner.run(context)
+            return@route Handled(
+                "Running the cursor test.",
+                "cursor test: launched and driving the course"
+            )
+        }
 
         // ---- instant native intents ------------------------------------------------
 
         YOUTUBE_SEARCH.matchEntire(text)?.let { match ->
             val query = cleanQuery(match.groupValues[1])
             if (query.isNotEmpty()) {
-                return@withContext NativeIntents.youtubeSearch(context, query)?.let {
+                return@route NativeIntents.youtubeSearch(context, query)?.let {
                     Handled("Searching YouTube for $query.", it)
                 }
             }
@@ -50,7 +107,7 @@ object OfflineCommandRouter {
         GOOGLE_SEARCH.matchEntire(text)?.let { match ->
             val query = cleanQuery(match.groupValues[1].ifEmpty { match.groupValues[2] })
             if (query.isNotEmpty()) {
-                return@withContext NativeIntents.webSearch(context, query)?.let {
+                return@route NativeIntents.webSearch(context, query)?.let {
                     Handled("Searching for $query.", it)
                 }
             }
@@ -67,14 +124,14 @@ object OfflineCommandRouter {
                     else -> null
                 }
                 if (target != null) {
-                    return@withContext Handled("Opening $app for $query.", target)
+                    return@route Handled("Opening $app for $query.", target)
                 }
             }
         }
 
         PLAY_MEDIA.matchEntire(text)?.let { match ->
             val query = cleanQuery(match.groupValues[1]).ifEmpty { "music" }
-            return@withContext NativeIntents.playMedia(context, query)?.let {
+            return@route NativeIntents.playMedia(context, query)?.let {
                 Handled("Playing $query.", it)
             }
         }
@@ -83,7 +140,7 @@ object OfflineCommandRouter {
             val target = match.groupValues[1].trim()
             // Only digits: a contact name needs the agent, this path must never guess.
             if (target.any { it.isDigit() }) {
-                return@withContext NativeIntents.dial(context, target)?.let {
+                return@route NativeIntents.dial(context, target)?.let {
                     Handled("Opening the dialer.", it)
                 }
             }
@@ -93,7 +150,7 @@ object OfflineCommandRouter {
             val site = cleanQuery(match.groupValues[1])
             val url = SITES[site]
             if (url != null) {
-                return@withContext NativeIntents.openUrl(context, url)?.let {
+                return@route NativeIntents.openUrl(context, url)?.let {
                     Handled("Opening ${site.replaceFirstChar { c -> c.uppercase() }}.", it)
                 }
             }
@@ -103,17 +160,17 @@ object OfflineCommandRouter {
 
         when (text) {
             "go home", "home", "go to home", "go to the home screen", "back to home" -> {
-                return@withContext navigation { it.pressHome() }?.let {
+                return@route navigation { it.pressHome() }?.let {
                     Handled("Home.", "home")
                 }
             }
             "go back", "back", "navigate back" -> {
-                return@withContext navigation { it.pressBack() }?.let {
+                return@route navigation { it.pressBack() }?.let {
                     Handled("Back.", "back")
                 }
             }
             "recents", "recent apps", "show recents", "open recents", "recent tasks" -> {
-                return@withContext navigation { it.recents() }?.let {
+                return@route navigation { it.recents() }?.let {
                     Handled("Recent apps.", "recents")
                 }
             }
@@ -121,7 +178,7 @@ object OfflineCommandRouter {
 
         SCROLL.matchEntire(text)?.let { match ->
             val direction = match.groupValues[1]
-            return@withContext navigation { service ->
+            return@route navigation { service ->
                 val result = service.scroll(direction)
                 if (result.startsWith("error")) null else result
             }?.let { Handled(if (direction == "down") "Scrolled down." else "Scrolled up.", it) }
@@ -129,19 +186,19 @@ object OfflineCommandRouter {
 
         VOLUME.matchEntire(text)?.let { match ->
             val direction = match.groupValues[1]
-            return@withContext setVolume(context, direction)
+            return@route setVolume(context, direction)
         }
         if (MUTE.matches(text)) {
-            return@withContext setVolume(context, "mute")
+            return@route setVolume(context, "mute")
         }
 
         FLASHLIGHT.matchEntire(text)?.let { match ->
             val word = match.groupValues[1].ifEmpty { match.groupValues[2] }
-            return@withContext flashlight(context, word == "on")
+            return@route flashlight(context, word == "on")
         }
 
         OPEN_APP.matchEntire(text)?.let { match ->
-            return@withContext openApp(context, match.groupValues[1])
+            return@route openApp(context, match.groupValues[1])
         }
     }
 
@@ -230,6 +287,9 @@ object OfflineCommandRouter {
         "gmail" to "https://mail.google.com"
     )
 
+    private val CURSOR_TEST = Regex(
+        "^(?:(?:run|start|do|launch|begin|take) )?(?:the )?cursor ?test$|^test (?:the )?cursor$"
+    )
     private val OPEN_APP = Regex("^(?:please )?(?:open|launch|start|run|go to) (?:the )?(.+?)(?: app)?$")
     private val OPEN_SITE = Regex("^(?:open|launch|go to) (?:the )?(.+?)(?: app| website| site)?$")
     private val OPEN_AND_SEARCH = Regex("^(?:open|launch) (.+?) and (?:search|find|look up) (?:for )?(.+)$")

@@ -111,6 +111,55 @@ and uploads it as an artifact. A `v*` tag also attaches the APK to a GitHub Rele
 - **Quick Settings tile.** Add the **Ahian** tile to the shade. One tap turns listening
   on or off over any app.
 
+## Phase 4 features
+
+- **Cursor Test benchmark app (`com.ahian.cursortest`).** A second, small APK in the
+  same Gradle build (`:cursor-test`). It has a flat dark UI and a five-stage course:
+  3 tap targets in different corners, a "Type code" field that needs `ahian` and
+  **Verify**, an **Enable Boost** switch that unlocks **Continue**, a 14-row scroll
+  hunt that ends in **Finish Test**, and a scorecard with time in ms and s, the tap
+  count and a grade (S under 5 s, A under 10 s, B under 18 s, C 18 s or more) plus
+  **Run Again**. Every control has a stable `contentDescription`, so an accessibility
+  service reads it.
+- **One-command benchmark.** Say or type `run the cursor test`, `start cursor test`,
+  `do the cursor test` or `test cursor`. Ahian opens the app and drives the course with
+  the virtual cursor: Start Test, the three targets, `ahian`, Verify, Enable Boost,
+  Continue, scroll, Finish Test. It then reads the scorecard and says one short
+  sentence with the time and the grade. The cloud prompt also points the model at the
+  **Cursor Test** app.
+- **Instant offline routines.** The **Memory** tab now has **Instant routines**: a
+  trigger phrase and a comma-separated list of local actions, for example
+  `night mode` -> `flashlight off, volume down, go home`. Two examples are seeded and
+  can be edited or deleted: `night mode` and `reset screen`. A match runs on the phone
+  in well under 200 ms with no API call. Routines live in the `routines` table of
+  `ahian_memory.db`.
+- **Tactile cursor haptics.** Each tap that the virtual cursor lands fires one crisp
+  `VibrationEffect.EFFECT_TICK` (API 29+), with a 12 ms pulse below that. Turn it off
+  with the **Cursor haptics** switch on the **BYOK** tab.
+- **Compact command history.** The **History** section on the **Agent** tab is
+  collapsed by default. It keeps the last 10 finished commands with the exact execution
+  time in ms and the source (`Offline` or `Cloud`), and each row has **Re-run** so two
+  speeds are easy to compare.
+- **Smaller APK.** The Ahian build keeps only the `arm64-v8a` native libraries (every
+  modern phone) and compresses the `.so` files inside the APK
+  (`useLegacyPackaging = true`). No voice model is bundled in `assets/`.
+
+## Build both APKs
+
+```bash
+gradle :app:assembleDebug :cursor-test:assembleDebug
+```
+
+- Ahian: `app/build/outputs/apk/debug/app-debug.apk`
+- Cursor Test: `cursor-test/build/outputs/apk/debug/cursor-test-debug.apk`
+
+GitHub Actions builds both APKs on every push, pull request and `v*` tag, copies them
+as `ahian-debug.apk` and `cursor-test-debug.apk` and uploads one artifact zip named
+**`ahian-suite-apks`**. A `v*` tag also attaches both APKs to the GitHub Release.
+
+Install both APKs for the benchmark: Ahian needs the Cursor Test app to be present
+before the voice command can drive it.
+
 ## On-device AI budget
 
 Default speech uses Android's built-in `SpeechRecognizer` and `TextToSpeech`, so it
