@@ -24,7 +24,9 @@ with a virtual mouse pointer while it works.
 | Instant local command router | `app/src/main/java/com/ahian/agent/tools/OfflineCommandRouter.kt` |
 | Quick Settings tile | `app/src/main/java/com/ahian/agent/service/AhianTileService.kt` |
 | Notch ring, caption, virtual cursor | `app/src/main/java/com/ahian/agent/ui/AhianOverlayService.kt` |
-| 3-tab UI | `app/src/main/java/com/ahian/agent/MainActivity.kt` |
+| Liquid Glass design system | `app/src/main/java/com/ahian/agent/ui/theme/GlassTheme.kt` |
+| Settings tab | `app/src/main/java/com/ahian/agent/ui/SettingsScreen.kt` |
+| 4-tab UI | `app/src/main/java/com/ahian/agent/MainActivity.kt` |
 
 ## Setup on the phone
 
@@ -37,8 +39,9 @@ with a virtual mouse pointer while it works.
    OpenAI-compatible URL. Add the API key, then tap **Fetch models** and pick one.
    Tap **Save**, then **Test connection**.
 7. Optional: add a remote MCP server URL (JSON-RPC `tools/list` and `tools/call`).
-8. Type a command on the Agent tab, hold the **Hold** button to talk, or turn on
-   "Hey Ahian" listening.
+8. Type a command on the Agent tab, tap **Talk** to speak a command, or turn on
+   "Hey Ahian" listening. Open the **Settings** tab to change the look, the cursor,
+   the step budget and the voice.
 
 High-risk actions (payments, deleting files or accounts, messages to new recipients)
 stop and wait for an in-app confirmation.
@@ -83,8 +86,8 @@ and uploads it as an artifact. A `v*` tag also attaches the APK to a GitHub Rele
 
 ## Phase 3 features
 
-- **Offline voice models (optional).** Open the **BYOK** tab, section **Offline voice
-  models**. Two rows: the wake word model (Sherpa-ONNX keyword spotting, about 15 MB)
+- **Offline voice models (optional).** Open the **Settings** tab, section
+  **Voice & Offline**. Two rows: the wake word model (Sherpa-ONNX keyword spotting, about 15 MB)
   and the offline speech-to-text model (streaming Zipformer, about 55 MB). Each row has
   one-tap **Download** with a real progress bar and size indicator, and **Delete**.
   Models go to app-private storage and are never bundled in the APK. Total about 70 MB,
@@ -135,7 +138,7 @@ and uploads it as an artifact. A `v*` tag also attaches the APK to a GitHub Rele
   `ahian_memory.db`.
 - **Tactile cursor haptics.** Each tap that the virtual cursor lands fires one crisp
   `VibrationEffect.EFFECT_TICK` (API 29+), with a 12 ms pulse below that. Turn it off
-  with the **Cursor haptics** switch on the **BYOK** tab.
+  with the **Cursor haptics** switch on the **Settings** tab.
 - **Compact command history.** The **History** section on the **Agent** tab is
   collapsed by default. It keeps the last 10 finished commands with the exact execution
   time in ms and the source (`Offline` or `Cloud`), and each row has **Re-run** so two
@@ -143,6 +146,33 @@ and uploads it as an artifact. A `v*` tag also attaches the APK to a GitHub Rele
 - **Smaller APK.** The Ahian build keeps only the `arm64-v8a` native libraries (every
   modern phone) and compresses the `.so` files inside the APK
   (`useLegacyPackaging = true`). No voice model is bundled in `assets/`.
+
+## Phase 5 features
+
+- **Four tabs.** The bottom bar is now a detached floating glass pill with **Agent**,
+  **Memory**, **BYOK** and **Settings**. A glass indicator pill slides behind the active
+  tab with spring physics. **BYOK** keeps only the provider chips, the masked API key,
+  the base URL, the model name with **Fetch models**, the remote MCP URL, **Save** and
+  **Test connection**.
+- **Settings tab.** Four frosted sections: **Cursor & Overlay** (virtual cursor, curved
+  path, speed `Fast` / `Balanced` / `Human`, `ahian` label, cursor haptics, **Preview
+  Cursor & Ring**), **Agent Behaviour** (steps `15` / `30` / `50`, instant spoken ack,
+  safety dialog), **Voice & Offline** (wake word, speech-rate slider, offline model
+  manager with real size and progress), **Appearance** (`Glass` / `Matte Flat`) and
+  **System** (Quick Settings tip, permission status, collapsed diagnostics). Every
+  switch saves at once in `AppSettings`; the step budget stays in the encrypted vault.
+- **Liquid Glass shell.** Deep obsidian canvas (`#08080A`) with two very soft neutral
+  light pools at 4-6% alpha. `GlassCard`, `GlassPill`, `GlassInput` and `GlassButton`
+  use a 6-9% white fill, a razor-thin `0.75dp` specular border (white at 22% on the top
+  edge, 5% on the bottom), rounded 20dp cards and 28dp nav bar. On Android 12+ the light
+  pools use `RenderEffect` blur; older phones get the same soft radial gradient with no
+  blur cost. **Matte Flat** swaps every surface to `#18181C` at 72%.
+- **Quieter motion.** `Spring.DampingRatioNoBouncy` with `Spring.StiffnessMediumLow` for
+  the tab indicator, `animateContentSize` for expanding cards, and a 0.97 press scale.
+  Text stays `#F4F4F5` primary and `#A1A1AA` secondary, with tabular numerals for ms and
+  step counts. No emojis in the UI.
+- **Cursor settings are live.** The overlay reads speed, curved path, label and the
+  cursor on/off switch per move, so a change applies to the next tap.
 
 ## Build both APKs
 

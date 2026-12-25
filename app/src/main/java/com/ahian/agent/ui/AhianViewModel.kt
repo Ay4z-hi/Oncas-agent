@@ -12,6 +12,7 @@ import com.ahian.agent.agent.AgentController
 import com.ahian.agent.data.AhianMemoryDb
 import com.ahian.agent.data.ApiKeyVault
 import com.ahian.agent.data.AppSettings
+import com.ahian.agent.data.CursorSpeed
 import com.ahian.agent.data.LlmProvider
 import com.ahian.agent.data.MemoryFact
 import com.ahian.agent.data.Routine
@@ -118,11 +119,44 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
     /** Quiet tactile tick when the cursor lands on a tap. */
     var hapticsEnabled by mutableStateOf(true)
 
+    // ------------------------------------------------------- Phase 5 settings state
+
+    /** Liquid Glass shell. False shows the matte flat shell. */
+    var glassEnabled by mutableStateOf(true)
+
+    var cursorEnabled by mutableStateOf(true)
+
+    /** Curved Bézier travel for the virtual pointer. */
+    var curvedPath by mutableStateOf(true)
+
+    var cursorSpeed by mutableStateOf(CursorSpeed.BALANCED)
+
+    /** The small "ahian" label above the pointer tip. */
+    var showLabel by mutableStateOf(true)
+
+    var instantAcks by mutableStateOf(true)
+
+    var safetyConfirm by mutableStateOf(true)
+
+    var wakeWord by mutableStateOf(false)
+
+    var ttsRate by mutableStateOf(1f)
+
     init {
         loadConfig()
         refreshFacts()
         refreshRoutines()
         hapticsEnabled = AppSettings.hapticsEnabled(app)
+        glassEnabled = AppSettings.glassEnabled(app)
+        cursorEnabled = AppSettings.cursorEnabled(app)
+        curvedPath = AppSettings.curvedPath(app)
+        cursorSpeed = AppSettings.cursorSpeed(app)
+        showLabel = AppSettings.labelEnabled(app)
+        instantAcks = AppSettings.instantAcks(app)
+        safetyConfirm = AppSettings.safetyConfirm(app)
+        wakeWord = AppSettings.wakeWordEnabled(app)
+        ttsRate = AppSettings.ttsRate(app)
+        speaker.setRate(ttsRate)
         refreshModels()
         installSafetyGate()
         // One runner for the Run button, push-to-talk and the wake service.
@@ -390,6 +424,55 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
         AppSettings.setHapticsEnabled(getApplication(), enabled)
     }
 
+    // ------------------------------------------------------------------ settings tab
+
+    fun useGlass(enabled: Boolean) {
+        glassEnabled = enabled
+        AppSettings.setGlassEnabled(getApplication(), enabled)
+    }
+
+    fun useCursor(enabled: Boolean) {
+        cursorEnabled = enabled
+        AppSettings.setCursorEnabled(getApplication(), enabled)
+    }
+
+    fun useCurvedPath(enabled: Boolean) {
+        curvedPath = enabled
+        AppSettings.setCurvedPath(getApplication(), enabled)
+    }
+
+    fun chooseCursorSpeed(speed: CursorSpeed) {
+        cursorSpeed = speed
+        AppSettings.setCursorSpeed(getApplication(), speed)
+    }
+
+    fun useLabel(enabled: Boolean) {
+        showLabel = enabled
+        AppSettings.setLabelEnabled(getApplication(), enabled)
+    }
+
+    fun useAcks(enabled: Boolean) {
+        instantAcks = enabled
+        AppSettings.setInstantAcks(getApplication(), enabled)
+    }
+
+    fun useSafetyConfirm(enabled: Boolean) {
+        safetyConfirm = enabled
+        AppSettings.setSafetyConfirm(getApplication(), enabled)
+    }
+
+    fun useWakeWord(enabled: Boolean) {
+        wakeWord = enabled
+        AppSettings.setWakeWordEnabled(getApplication(), enabled)
+        changeListening(enabled)
+    }
+
+    fun chooseTtsRate(rate: Float) {
+        ttsRate = rate
+        AppSettings.setTtsRate(getApplication(), rate)
+        speaker.setRate(rate)
+    }
+
     /** Runs a past command again, so two speeds are easy to compare. */
     fun rerun(record: CommandRecord) {
         if (AgentController.isRunning) return
@@ -400,13 +483,18 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
 
     private fun installSafetyGate() {
         registry.confirmHighRisk = { assessment, tool, args ->
-            suspendCancellableCoroutine { continuation ->
-                pendingRisk = RiskRequest(
-                    tool = tool,
-                    args = args.toString(),
-                    reason = assessment.reason,
-                    continuation = continuation
-                )
+            if (!safetyConfirm) {
+                // The user turned the dialog off in Settings.
+                true
+            } else {
+                suspendCancellableCoroutine { continuation ->
+                    pendingRisk = RiskRequest(
+                        tool = tool,
+                        args = args.toString(),
+                        reason = assessment.reason,
+                        continuation = continuation
+                    )
+                }
             }
         }
     }
@@ -451,6 +539,8 @@ class AhianViewModel(app: Application) : AndroidViewModel(app), AgentController.
 
     fun changeListening(enabled: Boolean) {
         isListening = enabled
+        wakeWord = enabled
+        AppSettings.setWakeWordEnabled(getApplication(), enabled)
         try {
             if (enabled) {
                 AhianWakeService.start(getApplication())

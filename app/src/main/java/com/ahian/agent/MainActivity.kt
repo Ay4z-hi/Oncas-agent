@@ -54,12 +54,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -99,14 +96,20 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.ahian.agent.access.AhianAccessibilityService
 import com.ahian.agent.data.LlmProvider
 import com.ahian.agent.data.MemoryFact
-import com.ahian.agent.data.VaultConfig
 import com.ahian.agent.ui.AhianColors
 import com.ahian.agent.ui.AhianOverlayService
 import com.ahian.agent.ui.AhianTheme
 import com.ahian.agent.ui.AhianViewModel
 import com.ahian.agent.ui.CommandRecord
-import com.ahian.agent.ui.ModelUi
 import com.ahian.agent.ui.RiskRequest
+import com.ahian.agent.ui.SettingsScreen
+import com.ahian.agent.ui.theme.AhianShell
+import com.ahian.agent.ui.theme.Glass
+import com.ahian.agent.ui.theme.GlassBackground
+import com.ahian.agent.ui.theme.GlassBottomBar
+import com.ahian.agent.ui.theme.GlassButton
+import com.ahian.agent.ui.theme.GlassCard
+import com.ahian.agent.ui.theme.GlassInput
 
 class MainActivity : ComponentActivity() {
 
@@ -116,7 +119,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             AhianTheme {
-                AhianApp(viewModel)
+                // The Glass / Matte Flat choice is live, so a switch redraws at once.
+                AhianShell(glass = viewModel.glassEnabled) {
+                    AhianApp(viewModel)
+                }
             }
         }
         // Warm the overlay so the first tap already shows the cursor.
@@ -157,13 +163,24 @@ fun AhianApp(vm: AhianViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val context = LocalContext.current
+    val permissionStatus = remember(refresh) {
+        listOf(
+            "Accessibility" to isAccessibilityEnabled(context),
+            "Microphone" to hasMicrophone(context),
+            "Notifications" to hasNotifications(context),
+            "Battery" to hasBatteryExemption(context),
+            "Display over other apps" to AhianOverlayService.canDrawOverlays(context)
+        )
+    }
+    GlassBackground {
     Scaffold(
-        containerColor = AhianColors.Background,
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = AhianColors.Background,
-                    titleContentColor = AhianColors.TextPrimary
+                    containerColor = Color.Transparent,
+                    titleContentColor = Glass.TextPrimary
                 ),
                 title = {
                     Column {
@@ -176,7 +193,7 @@ fun AhianApp(vm: AhianViewModel) {
                                 else -> "Idle"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = AhianColors.TextSecondary
+                            color = Glass.TextSecondary
                         )
                     }
                 },
@@ -187,7 +204,11 @@ fun AhianApp(vm: AhianViewModel) {
             )
         },
         bottomBar = {
-            NavigationBarFlat(current = tab, onSelect = { tab = it })
+            GlassBottomBar(
+                labels = TABS,
+                current = tab,
+                onSelect = { tab = it }
+            )
         }
     ) { padding ->
         Crossfade(
@@ -203,17 +224,33 @@ fun AhianApp(vm: AhianViewModel) {
                 when (current) {
                     0 -> AgentTab(vm, refresh)
                     1 -> MemoryTab(vm)
-                    else -> ByokTab(vm)
+                    2 -> ByokTab(vm)
+                    else -> SettingsScreen(
+                        vm = vm,
+                        permissionStatus = permissionStatus,
+                        onOpenSystemSettings = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }.onFailure { vm.logLine("ERROR", "Cannot open app settings: ${it.message}") }
+                        },
+                        onPreviewCursor = { vm.previewOverlay() }
+                    )
                 }
             }
         }
+    }
     }
 
     if (vm.showModelSheet) {
         ModalBottomSheet(
             onDismissRequest = { vm.showModelSheet = false },
             sheetState = sheetState,
-            containerColor = AhianColors.Surface,
+            containerColor = if (vm.glassEnabled) Color(0xF2141416) else AhianColors.Surface,
             dragHandle = null
         ) {
             Column(
@@ -265,40 +302,8 @@ fun AhianApp(vm: AhianViewModel) {
 
 // ---------------------------------------------------------------------- navigation
 
-@Composable
-private fun NavigationBarFlat(current: Int, onSelect: (Int) -> Unit) {
-    val labels = listOf("Agent", "Memory", "BYOK")
-    Column {
-        HorizontalDivider(color = AhianColors.Border)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(AhianColors.Background)
-                .padding(vertical = 6.dp, horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            labels.forEachIndexed { index, label ->
-                val selected = current == index
-                Surface(
-                    color = if (selected) AhianColors.Input else Color.Transparent,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .toggleable(value = selected) { onSelect(index) }
-                ) {
-                    Text(
-                        text = label,
-                        modifier = Modifier.padding(vertical = 10.dp),
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) AhianColors.TextPrimary else AhianColors.TextSecondary
-                    )
-                }
-            }
-        }
-    }
-}
+/** The four tabs of the floating glass bar. */
+private val TABS = listOf("Agent", "Memory", "BYOK", "Settings")
 
 @Composable
 private fun BreathingDot() {
@@ -350,11 +355,10 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
         Spacer(Modifier.height(8.dp))
 
         // Always-On Listening: one clean row with a quiet status dot.
-        Surface(
-            color = AhianColors.Surface,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, AhianColors.Border),
-            modifier = Modifier.fillMaxWidth()
+        GlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -424,38 +428,33 @@ private fun AgentTab(vm: AhianViewModel, refresh: Int) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Button(
+            GlassButton(
+                label = "Run",
                 onClick = { vm.runCommand() },
                 enabled = !vm.isRunning && vm.command.isNotBlank(),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AhianColors.Accent,
-                    contentColor = AhianColors.Background
-                ),
+                primary = true,
                 modifier = Modifier.weight(1f)
-            ) { Text("Run") }
+            )
 
-            OutlinedButton(
+            GlassButton(
+                label = "Stop",
                 onClick = { vm.stopAgent() },
                 enabled = vm.isRunning,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, AhianColors.Border),
                 modifier = Modifier.weight(1f)
-            ) { Text("Stop", color = AhianColors.TextPrimary) }
+            )
         }
 
         // Shows only after a pause, so the next tap continues the same task.
         if (vm.canContinue) {
             Spacer(Modifier.height(8.dp))
-            OutlinedButton(
+            GlassButton(
+                label = "Continue",
                 onClick = { vm.continueAgent() },
                 enabled = !vm.isRunning,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, AhianColors.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .semantics { contentDescription = "Continue" }
-            ) { Text("Continue", color = AhianColors.TextPrimary) }
+            )
         }
 
         AnimatedVisibility(visible = vm.isPushingToTalk) {
@@ -1068,39 +1067,6 @@ private fun ByokTab(vm: AhianViewModel) {
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        SectionTitle("Steps per command")
-        Text(
-            "Ahian pauses at the limit. Tap Continue on the Agent tab to keep going.",
-            style = MaterialTheme.typography.bodySmall,
-            color = AhianColors.TextSecondary,
-            modifier = Modifier.padding(top = 4.dp)
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            VaultConfig.STEP_CHOICES.forEach { steps ->
-                FilterChip(
-                    selected = vm.maxSteps == steps,
-                    onClick = { vm.chooseMaxSteps(steps) },
-                    label = { Text("$steps", fontSize = 13.sp) },
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.semantics { contentDescription = "Step limit $steps" },
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = AhianColors.Input,
-                        labelColor = AhianColors.TextSecondary,
-                        selectedContainerColor = AhianColors.Accent,
-                        selectedLabelColor = AhianColors.Background
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = vm.maxSteps == steps,
-                        borderColor = AhianColors.Border,
-                        selectedBorderColor = AhianColors.Accent
-                    )
-                )
-            }
-        }
-
         if (vm.configStatus.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
             Surface(
@@ -1120,123 +1086,13 @@ private fun ByokTab(vm: AhianViewModel) {
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider(color = AhianColors.Border)
-        Spacer(Modifier.height(10.dp))
-
-        // Quiet toggle for the crisp tick when the cursor lands on a tap.
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "Cursor haptics",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = AhianColors.TextPrimary
-                )
-                Text(
-                    "A short tick each time the pointer lands and taps.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AhianColors.TextSecondary
-                )
-            }
-            Switch(
-                checked = vm.hapticsEnabled,
-                onCheckedChange = { vm.setHaptics(it) },
-                modifier = Modifier.semantics { contentDescription = "Cursor haptics" },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = AhianColors.Background,
-                    checkedTrackColor = AhianColors.Accent,
-                    uncheckedThumbColor = AhianColors.TextSecondary,
-                    uncheckedTrackColor = AhianColors.Input,
-                    uncheckedBorderColor = AhianColors.Border
-                )
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider(color = AhianColors.Border)
-        Spacer(Modifier.height(10.dp))
-        SectionTitle("Offline voice models")
-        Text(
-            "Optional. Download once, then the wake word and the command run on the phone with no network and no Google speech beeps. Total about 70 MB.",
-            style = MaterialTheme.typography.bodySmall,
-            color = AhianColors.TextSecondary,
-            modifier = Modifier.padding(top = 4.dp)
-        )
-        Spacer(Modifier.height(8.dp))
-        vm.modelUi.forEach { model ->
-            ModelRow(
-                model = model,
-                onDownload = { vm.downloadModel(model.id) },
-                onDelete = { vm.deleteModel(model.id) }
-            )
-            Spacer(Modifier.height(8.dp))
-        }
-
-        Spacer(Modifier.height(10.dp))
-        HorizontalDivider(color = AhianColors.Border)
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
             "Gemini uses its OpenAI-compatible endpoint: ${LlmProvider.GEMINI.baseUrl}",
             style = MaterialTheme.typography.labelSmall,
             color = AhianColors.TextSecondary
         )
         Spacer(Modifier.height(24.dp))
-    }
-}
-
-// ---------------------------------------------------------------------- model manager
-
-@Composable
-private fun ModelRow(model: ModelUi, onDownload: () -> Unit, onDelete: () -> Unit) {
-    Surface(
-        color = AhianColors.Surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, AhianColors.Border),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        model.label,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AhianColors.TextPrimary
-                    )
-                    Text(
-                        text = when {
-                            model.busy -> "Downloading ${(model.progress * 100).toInt()}%"
-                            model.installed -> "Installed · ${model.onDisk}"
-                            else -> "Not installed · about ${model.approxSizeMb} MB"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AhianColors.TextSecondary
-                    )
-                }
-                if (model.installed) {
-                    TextButton(onClick = onDelete) {
-                        Text("Delete", fontSize = 12.sp, color = AhianColors.TextSecondary)
-                    }
-                } else if (!model.busy) {
-                    TextButton(onClick = onDownload) {
-                        Text("Download", fontSize = 12.sp, color = AhianColors.TextPrimary)
-                    }
-                }
-            }
-            if (model.busy) {
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { model.progress.coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp),
-                    color = AhianColors.Accent,
-                    trackColor = AhianColors.Input
-                )
-            }
-        }
     }
 }
 
@@ -1262,27 +1118,15 @@ private fun FlatField(
     visualTransformation: VisualTransformation = VisualTransformation.None,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    OutlinedTextField(
+    // GlassInput keeps the same call site for both the Glass and the Matte Flat shell.
+    GlassInput(
         value = value,
         onValueChange = onValueChange,
-        label = { Text(label, fontSize = 12.sp) },
-        placeholder = placeholder?.let { { Text(it, fontSize = 13.sp, color = AhianColors.TextSecondary) } },
-        singleLine = true,
-        visualTransformation = visualTransformation,
-        trailingIcon = trailing,
-        shape = RoundedCornerShape(10.dp),
+        label = label,
         modifier = modifier,
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedContainerColor = AhianColors.Input,
-            unfocusedContainerColor = AhianColors.Input,
-            focusedBorderColor = AhianColors.Accent.copy(alpha = 0.6f),
-            unfocusedBorderColor = AhianColors.Border,
-            focusedTextColor = AhianColors.TextPrimary,
-            unfocusedTextColor = AhianColors.TextPrimary,
-            focusedLabelColor = AhianColors.TextSecondary,
-            unfocusedLabelColor = AhianColors.TextSecondary,
-            cursorColor = AhianColors.Accent
-        )
+        placeholder = placeholder,
+        visualTransformation = visualTransformation,
+        trailing = trailing
     )
 }
 

@@ -29,6 +29,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
+import com.ahian.agent.data.AppSettings
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
@@ -484,6 +485,10 @@ class AhianOverlayService : Service() {
             onArrive: (() -> Unit)? = null
         ) {
             moveAnimator?.cancel()
+            if (!AppSettings.cursorEnabled(context)) {
+                onArrive?.invoke()
+                return
+            }
             if (cursorAlpha <= 0.01f && cursorX == 0f && cursorY == 0f) showCursorAtCenter()
             val startX = cursorX
             val startY = cursorY
@@ -491,9 +496,14 @@ class AhianOverlayService : Service() {
             val dy = targetY - startY
             val dist = hypot(dx, dy)
 
+            // Settings tab: the curved path can be turned off, and the speed picks the
+            // glide time. Both are read per move, so a change applies at once.
+            val curved = AppSettings.curvedPath(context)
+            val speedFactor = AppSettings.cursorSpeed(context).factor
+
             // Unit vector at 90 degrees to the travel line: the bend goes along it.
-            val perpX = if (dist > 1f) -dy / dist else 0f
-            val perpY = if (dist > 1f) dx / dist else 0f
+            val perpX = if (curved && dist > 1f) -dy / dist else 0f
+            val perpY = if (curved && dist > 1f) dx / dist else 0f
 
             // Random side per move, so the hand never repeats the same arc.
             val side = if (Random.nextBoolean()) 1f else -1f
@@ -517,7 +527,8 @@ class AhianOverlayService : Service() {
 
             // Short taps stay snappy (280 ms), long sweeps take 420 ms.
             val span = (dist / (640f * density)).coerceIn(0f, 1f)
-            val travel = maxOf(durationMs, (280f + 140f * span).toLong()).coerceAtMost(420L)
+            val baseTravel = maxOf(durationMs, (280f + 140f * span).toLong())
+            val travel = (baseTravel * speedFactor).toLong().coerceIn(120L, 900L)
 
             moveAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = travel
@@ -656,6 +667,8 @@ class AhianOverlayService : Service() {
 
         private fun drawCursor(canvas: Canvas) {
             if (cursorAlpha <= 0.01f) return
+            // Settings tab: the virtual cursor can be turned off completely.
+            if (!AppSettings.cursorEnabled(context)) return
             val alpha = (cursorAlpha * 255).toInt().coerceIn(0, 255)
             if (rippleProgress >= 0f) {
                 val rippleRadius = (10f + 30f * rippleProgress) * density
@@ -670,6 +683,7 @@ class AhianOverlayService : Service() {
             canvas.drawPath(pointerPath, pointerOutline)
             canvas.restore()
 
+            if (!AppSettings.labelEnabled(context)) return
             // Very small "ahian" label floating right above the pointer tip. It is drawn in
             // the same frame as the tip, so it never lags or jitters behind it.
             labelPaint.alpha = (alpha * 0.72f).toInt().coerceIn(0, 255)

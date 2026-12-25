@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.util.Log
+import com.ahian.agent.data.AppSettings
 import java.util.Locale
 import kotlin.random.Random
 
@@ -423,11 +424,16 @@ object VoiceDiagnostics {
 /** Spoken replies through Android TextToSpeech. */
 class AhianSpeaker(context: Context) {
 
+    private val appContext = context.applicationContext
     private var ready = false
+
+    /** Speech rate kept here so a change before the engine is ready still applies. */
+    @Volatile
+    private var rate = AppSettings.ttsRate(appContext)
     private var tts: TextToSpeech? = null
 
     init {
-        tts = TextToSpeech(context.applicationContext) { status ->
+        tts = TextToSpeech(appContext) { status ->
             ready = status == TextToSpeech.SUCCESS
             if (ready) {
                 try {
@@ -435,6 +441,7 @@ class AhianSpeaker(context: Context) {
                 } catch (t: Throwable) {
                     Log.w("AhianSpeaker", "Language not available", t)
                 }
+                tts?.setSpeechRate(rate)
                 tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         SpeechBus.speaking = true
@@ -466,9 +473,16 @@ class AhianSpeaker(context: Context) {
         tts?.speak(cleanForSpeech(text).take(400), TextToSpeech.QUEUE_FLUSH, null, "ahian-speech")
     }
 
+    /** Speech rate from the Settings tab. 1.0 is the engine default. */
+    fun setRate(value: Float) {
+        rate = value.coerceIn(AppSettings.MIN_TTS_RATE, AppSettings.MAX_TTS_RATE)
+        if (ready) tts?.setSpeechRate(rate)
+    }
+
     /** Short acknowledgment spoken at once, before the cloud round trip. */
     fun speakAck() {
         if (!ready) return
+        if (!AppSettings.instantAcks(appContext)) return
         val line = ACKS[Random.nextInt(ACKS.size)]
         tts?.speak(line, TextToSpeech.QUEUE_ADD, null, "ahian-ack")
     }
