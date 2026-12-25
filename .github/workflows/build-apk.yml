@@ -1,0 +1,56 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Assemble both debug APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Ahian and Cursor Test debug APKs
+        run: gradle :app:assembleDebug :cursor-test:assembleDebug --stacktrace --no-daemon
+
+      - name: Collect both APKs into one folder
+        run: |
+          mkdir -p artifacts
+          cp app/build/outputs/apk/debug/app-debug.apk artifacts/ahian-debug.apk
+          cp cursor-test/build/outputs/apk/debug/cursor-test-debug.apk artifacts/cursor-test-debug.apk
+          ls -lh artifacts
+
+      - name: Upload the ahian-suite-apks artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ahian-suite-apks
+          path: artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach both APKs to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.apk
+          generate_release_notes: true

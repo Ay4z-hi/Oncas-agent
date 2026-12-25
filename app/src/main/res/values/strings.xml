@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ahian</string>
+    <string name="accessibility_service_label">Ahian phone control</string>
+    <string name="accessibility_service_description">Ahian reads the screen and performs taps, typing and scrolling for you. It only acts on commands you give in the app.</string>
+    <string name="notification_channel_listening">Ahian listening</string>
+    <string name="notification_title">Ahian</string>
+    <string name="notification_listening">Ahian is listening — say Hey Ahian</string>
+</resources>
